@@ -3483,3 +3483,78 @@ fn tsql_if_object_id_is_not_null_drop_table_still_parses_as_drop_if_exists() {
         ["DROP TABLE IF EXISTS t"]
     );
 }
+
+#[test]
+fn tsql_convert_to_string_with_date_style_formats_the_date_for_other_targets() {
+    for (target, expected) in [
+        (
+            DialectType::DuckDB,
+            "SELECT CAST(STRFTIME(d, '%Y%m%d') AS TEXT(30))",
+        ),
+        (
+            DialectType::PostgreSQL,
+            "SELECT CAST(TO_CHAR(d, 'YYYYMMDD') AS VARCHAR(30))",
+        ),
+        (
+            DialectType::Redshift,
+            "SELECT CAST(TO_CHAR(d, 'YYYYMMDD') AS VARCHAR(30))",
+        ),
+        (
+            DialectType::Oracle,
+            "SELECT CAST(TO_CHAR(d, 'YYYYMMDD') AS VARCHAR2(30))",
+        ),
+        (
+            DialectType::Snowflake,
+            "SELECT CAST(TO_CHAR(d, 'yyyymmDD') AS VARCHAR(30))",
+        ),
+        (
+            DialectType::SQLite,
+            "SELECT CAST(STRFTIME('%Y%m%d', d) AS TEXT(30))",
+        ),
+        (
+            DialectType::Hive,
+            "SELECT CAST(DATE_FORMAT(d, 'yyyyMMdd') AS VARCHAR(30))",
+        ),
+        (DialectType::TSQL, "SELECT CONVERT(VARCHAR, d, 112)"),
+    ] {
+        assert_eq!(
+            transpile("SELECT CONVERT(VARCHAR, d, 112)", DialectType::TSQL, target).unwrap(),
+            [expected],
+            "{target:?}"
+        );
+    }
+
+    // The declared length and TRY_CONVERT carry over to the cast.
+    assert_eq!(
+        transpile(
+            "SELECT CONVERT(VARCHAR(10), d, 120), TRY_CONVERT(NVARCHAR, d, 121)",
+            DialectType::TSQL,
+            DialectType::DuckDB,
+        )
+        .unwrap(),
+        [
+            "SELECT CAST(STRFTIME(d, '%Y-%m-%d %H:%M:%S') AS TEXT(10)), \
+          TRY_CAST(STRFTIME(d, '%Y-%m-%d %H:%M:%S.%f') AS TEXT(30))"
+        ]
+    );
+    // SQLite's %f is seconds with their fraction.
+    assert_eq!(
+        transpile(
+            "SELECT CONVERT(VARCHAR, d, 121)",
+            DialectType::TSQL,
+            DialectType::SQLite,
+        )
+        .unwrap(),
+        ["SELECT CAST(STRFTIME('%Y-%m-%d %H:%M:%f', d) AS TEXT(30))"]
+    );
+    // A style on a string-to-date conversion still parses the string.
+    assert_eq!(
+        transpile(
+            "SELECT CONVERT(DATETIME, x, 126)",
+            DialectType::TSQL,
+            DialectType::DuckDB,
+        )
+        .unwrap(),
+        ["SELECT STRPTIME(x, '%Y-%m-%dT%H:%M:%S.%f')"]
+    );
+}

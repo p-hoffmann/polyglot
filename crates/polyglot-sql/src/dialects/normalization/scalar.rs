@@ -4095,12 +4095,6 @@ pub(super) fn rewrite(
 
                                         // For string target types: style is the OUTPUT format for dates -> strings
                                         match target {
-                                            DialectType::DuckDB => {
-                                                Ok(Expression::Function(Box::new(Function::new(
-                                                    "STRPTIME".to_string(),
-                                                    vec![value_expr, Expression::string(&c_fmt)],
-                                                ))))
-                                            }
                                             DialectType::Spark | DialectType::Databricks => {
                                                 // For string target types with style: CAST(DATE_FORMAT(x, fmt) AS type)
                                                 // Determine the target string type
@@ -4191,24 +4185,35 @@ pub(super) fn rewrite(
                                                     },
                                                 )))
                                             }
-                                            DialectType::Hive => {
-                                                let func_name = "TO_TIMESTAMP";
-                                                Ok(Expression::Function(Box::new(Function::new(
-                                                    func_name.to_string(),
-                                                    vec![value_expr, Expression::string(java_fmt)],
-                                                ))))
-                                            }
-                                            _ => Ok(Expression::Cast(Box::new(
-                                                crate::expressions::Cast {
-                                                    this: value_expr,
+                                            _ => {
+                                                // CONVERT(VARCHAR(n), d, style)
+                                                // -> CAST(<d formatted as style> AS VARCHAR(n)).
+                                                // TimeToStr is the typed format node each generator prints
+                                                // natively (STRFTIME, TO_CHAR, ...); the cast keeps
+                                                // CONVERT's result type and length.
+                                                let formatted = Expression::TimeToStr(Box::new(
+                                                    crate::expressions::TimeToStr {
+                                                        this: Box::new(value_expr),
+                                                        format: c_fmt,
+                                                        culture: None,
+                                                        zone: None,
+                                                    },
+                                                ));
+                                                let cast = crate::expressions::Cast {
+                                                    this: formatted,
                                                     to: dt,
                                                     trailing_comments: Vec::new(),
                                                     double_colon_syntax: false,
                                                     format: None,
                                                     default: None,
                                                     inferred_type: None,
-                                                },
-                                            ))),
+                                                };
+                                                Ok(if is_try {
+                                                    Expression::TryCast(Box::new(cast))
+                                                } else {
+                                                    Expression::Cast(Box::new(cast))
+                                                })
+                                            }
                                         }
                                     } else {
                                         // Unknown style, just CAST

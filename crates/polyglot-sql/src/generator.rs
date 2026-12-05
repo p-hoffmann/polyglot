@@ -43584,6 +43584,16 @@ impl Generator {
                 self.write("'");
                 self.write(")");
             }
+            Some(DialectType::SQLite) => {
+                // SQLite: STRFTIME(format, value) - C format; its %f is seconds with
+                // their fraction (SS.SSS)
+                self.write_keyword("STRFTIME");
+                self.write("('");
+                self.write(&e.format.replace("%S.%f", "%f"));
+                self.write("', ");
+                self.generate_expression(&e.this)?;
+                self.write(")");
+            }
             Some(DialectType::ClickHouse) => {
                 // ClickHouse: formatDateTime(value, strftime_format)
                 let format = if e.format.contains('%') {
