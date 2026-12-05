@@ -3558,3 +3558,42 @@ fn tsql_convert_to_string_with_date_style_formats_the_date_for_other_targets() {
         ["SELECT STRPTIME(x, '%Y-%m-%dT%H:%M:%S.%f')"]
     );
 }
+
+#[test]
+fn tsql_if_object_id_guard_with_multi_statement_block_is_not_collapsed() {
+    // Only a block that holds the single guarded statement collapses into
+    // CREATE TABLE IF NOT EXISTS / DROP TABLE IF EXISTS. A longer block must not
+    // guard its first statement alone and run the rest unconditionally.
+    for sql in [
+        "IF OBJECT_ID('t', 'U') IS NULL BEGIN CREATE TABLE t (a INT); INSERT INTO t VALUES (1); END",
+        "IF OBJECT_ID('t', 'U') IS NOT NULL BEGIN DROP TABLE t; DROP TABLE u; END",
+    ] {
+        match parse(sql, DialectType::TSQL) {
+            Err(_) => {}
+            Ok(statements) => assert!(
+                !matches!(
+                    statements.first(),
+                    Some(Expression::CreateTable(_) | Expression::DropTable(_))
+                ),
+                "guard collapsed onto the first statement of {sql:?}: {statements:?}"
+            ),
+        }
+    }
+
+    for (sql, expected) in [
+        (
+            "IF OBJECT_ID('t', 'U') IS NULL BEGIN CREATE TABLE t (a INT) END",
+            "CREATE TABLE IF NOT EXISTS t (a INT)",
+        ),
+        (
+            "IF OBJECT_ID('t', 'U') IS NOT NULL BEGIN DROP TABLE t; END",
+            "DROP TABLE IF EXISTS t",
+        ),
+    ] {
+        assert_eq!(
+            transpile(sql, DialectType::TSQL, DialectType::DuckDB).unwrap(),
+            [expected],
+            "{sql}"
+        );
+    }
+}

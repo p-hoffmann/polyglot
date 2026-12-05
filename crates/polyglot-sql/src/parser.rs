@@ -57610,27 +57610,30 @@ impl Parser {
                                     break;
                                 }
                             }
-                            // If we had BEGIN, consume optional ; and END
-                            if has_begin {
+                            // A BEGIN block must hold just the DROP: optional ; then END.
+                            // Otherwise later statements in the block would lose the guard.
+                            let closed = !has_begin || {
                                 let _ = self.match_token(TokenType::Semicolon);
-                                let _ = self.match_token(TokenType::End);
+                                self.match_token(TokenType::End)
+                            };
+                            if closed {
+                                return Ok(Some(Expression::DropTable(Box::new(
+                                    crate::expressions::DropTable {
+                                        temporary: false,
+                                        force: false,
+                                        names,
+                                        if_exists: true,
+                                        cascade: false,
+                                        cascade_constraints: false,
+                                        purge: false,
+                                        leading_comments: Vec::new(),
+                                        object_id_args: object_id_args_text,
+                                        sync: false,
+                                        iceberg: false,
+                                        restrict: false,
+                                    },
+                                ))));
                             }
-                            return Ok(Some(Expression::DropTable(Box::new(
-                                crate::expressions::DropTable {
-                                    temporary: false,
-                                    force: false,
-                                    names,
-                                    if_exists: true,
-                                    cascade: false,
-                                    cascade_constraints: false,
-                                    purge: false,
-                                    leading_comments: Vec::new(),
-                                    object_id_args: object_id_args_text,
-                                    sync: false,
-                                    iceberg: false,
-                                    restrict: false,
-                                },
-                            ))));
                         }
                     }
                 } else if self.match_text_seq(&["IS", "NULL"]) {
@@ -57639,14 +57642,17 @@ impl Parser {
                     let has_begin = self.match_token(TokenType::Begin);
                     if self.check(TokenType::Create) && self.check_next(TokenType::Table) {
                         if let Expression::CreateTable(mut ct) = self.parse_create()? {
-                            // If we had BEGIN, consume optional ; and END
-                            if has_begin {
+                            // A BEGIN block must hold just the CREATE: optional ; then END.
+                            // Otherwise later statements in the block would lose the guard.
+                            let closed = !has_begin || {
                                 let _ = self.match_token(TokenType::Semicolon);
-                                let _ = self.match_token(TokenType::End);
+                                self.match_token(TokenType::End)
+                            };
+                            if closed {
+                                ct.if_not_exists = true;
+                                ct.object_id_args = object_id_args_text;
+                                return Ok(Some(Expression::CreateTable(ct)));
                             }
-                            ct.if_not_exists = true;
-                            ct.object_id_args = object_id_args_text;
-                            return Ok(Some(Expression::CreateTable(ct)));
                         }
                     }
                 }
