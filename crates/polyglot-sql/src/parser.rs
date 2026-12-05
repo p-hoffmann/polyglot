@@ -14966,6 +14966,7 @@ impl Parser {
                 uuid: uuid.clone(),
                 with_partition_columns: Vec::new(),
                 with_connection: None,
+                object_id_args: None,
             })));
         }
 
@@ -15082,6 +15083,7 @@ impl Parser {
                 // BigQuery-specific fields parsed above
                 with_partition_columns,
                 with_connection,
+                object_id_args: None,
             })));
         }
 
@@ -15145,6 +15147,7 @@ impl Parser {
                 uuid: uuid.clone(),
                 with_partition_columns: Vec::new(),
                 with_connection: None,
+                object_id_args: None,
             })));
         }
 
@@ -15360,6 +15363,7 @@ impl Parser {
                     uuid: uuid.clone(),
                     with_partition_columns: Vec::new(),
                     with_connection: None,
+                    object_id_args: None,
                 })));
             }
 
@@ -15483,6 +15487,7 @@ impl Parser {
                 uuid: uuid.clone(),
                 with_partition_columns: Vec::new(),
                 with_connection: None,
+                object_id_args: None,
             })));
         }
 
@@ -15554,6 +15559,7 @@ impl Parser {
                     uuid: uuid.clone(),
                     with_partition_columns: Vec::new(),
                     with_connection: None,
+                    object_id_args: None,
                 })));
             }
         }
@@ -15645,6 +15651,7 @@ impl Parser {
                 uuid: uuid.clone(),
                 with_partition_columns: Vec::new(),
                 with_connection: None,
+                object_id_args: None,
             })));
         }
 
@@ -15696,6 +15703,7 @@ impl Parser {
                 uuid: uuid.clone(),
                 with_partition_columns: Vec::new(),
                 with_connection: None,
+                object_id_args: None,
             })));
         }
 
@@ -15745,6 +15753,7 @@ impl Parser {
                 uuid: uuid.clone(),
                 with_partition_columns: Vec::new(),
                 with_connection: None,
+                object_id_args: None,
             })));
         }
 
@@ -15810,6 +15819,7 @@ impl Parser {
                 uuid: uuid.clone(),
                 with_partition_columns: Vec::new(),
                 with_connection: None,
+                object_id_args: None,
             })));
         }
 
@@ -15870,6 +15880,7 @@ impl Parser {
                     uuid: uuid.clone(),
                     with_partition_columns: Vec::new(),
                     with_connection: None,
+                    object_id_args: None,
                 })));
             }
         }
@@ -16017,6 +16028,7 @@ impl Parser {
                 uuid: uuid.clone(),
                 with_partition_columns: Vec::new(),
                 with_connection: None,
+                object_id_args: None,
             })));
         }
 
@@ -17100,6 +17112,7 @@ impl Parser {
             uuid,
             with_partition_columns: Vec::new(),
             with_connection: None,
+            object_id_args: None,
         })))
     }
 
@@ -17256,6 +17269,7 @@ impl Parser {
             uuid: None,
             with_partition_columns: Vec::new(),
             with_connection: None,
+            object_id_args: None,
         })))
     }
 
@@ -57617,6 +57631,22 @@ impl Parser {
                                     restrict: false,
                                 },
                             ))));
+                        }
+                    }
+                } else if self.match_text_seq(&["IS", "NULL"]) {
+                    // IF OBJECT_ID(...) IS NULL [BEGIN] CREATE TABLE x ... [; END]
+                    // -> CREATE TABLE IF NOT EXISTS x ...
+                    let has_begin = self.match_token(TokenType::Begin);
+                    if self.check(TokenType::Create) && self.check_next(TokenType::Table) {
+                        if let Expression::CreateTable(mut ct) = self.parse_create()? {
+                            // If we had BEGIN, consume optional ; and END
+                            if has_begin {
+                                let _ = self.match_token(TokenType::Semicolon);
+                                let _ = self.match_token(TokenType::End);
+                            }
+                            ct.if_not_exists = true;
+                            ct.object_id_args = object_id_args_text;
+                            return Ok(Some(Expression::CreateTable(ct)));
                         }
                     }
                 }

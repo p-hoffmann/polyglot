@@ -952,6 +952,7 @@ pub(super) fn transform_select_into(
                         uuid: None,
                         with_partition_columns: Vec::new(),
                         with_connection: None,
+                        object_id_args: None,
                     };
                     return Expression::CreateTable(Box::new(ct));
                 }

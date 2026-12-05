@@ -487,6 +487,7 @@ pub(crate) fn create_table_as(
         uuid: None,
         with_partition_columns: Vec::new(),
         with_connection: None,
+        object_id_args: None,
     })))
 }
 

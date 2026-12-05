@@ -8560,6 +8560,11 @@ pub struct CreateTable {
     /// for external tables that reference a Cloud Resource connection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub with_connection: Option<TableRef>,
+    /// TSQL: OBJECT_ID arguments for reconstructing IF OBJECT_ID(...) IS NULL pattern
+    /// When set together with `if_not_exists`, TSQL generator outputs
+    /// IF OBJECT_ID(...) IS NULL CREATE TABLE ...
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_id_args: Option<String>,
 }
 
 /// Teradata index specification for CREATE TABLE
@@ -8632,6 +8637,7 @@ impl CreateTable {
             uuid: None,
             with_partition_columns: Vec::new(),
             with_connection: None,
+            object_id_args: None,
         }
     }
 }

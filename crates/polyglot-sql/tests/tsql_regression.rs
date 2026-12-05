@@ -3410,3 +3410,76 @@ fn any_eq_subquery_not_rewritten() {
     let out = pg_to_tsql("SELECT * FROM t WHERE col = ANY(SELECT id FROM s)");
     assert_eq!(out, "SELECT * FROM t WHERE col = ANY (SELECT id FROM s)");
 }
+
+#[test]
+fn tsql_if_object_id_is_null_create_table_parses_as_create_if_not_exists() {
+    for dialect_type in [DialectType::TSQL, DialectType::Fabric] {
+        let dialect = Dialect::get(dialect_type);
+        for sql in [
+            "IF OBJECT_ID('t', 'U') IS NULL CREATE TABLE t (a INT)",
+            "IF OBJECT_ID('t', 'U') IS NULL BEGIN CREATE TABLE t (a INT); END",
+        ] {
+            let statements = dialect.parse(sql).unwrap_or_else(|error| {
+                panic!("{dialect_type:?} parse failed for {sql:?}: {error}")
+            });
+            assert_eq!(statements.len(), 1, "{dialect_type:?}: {sql}");
+            let Expression::CreateTable(create) = &statements[0] else {
+                panic!("{dialect_type:?}: expected CREATE TABLE for {sql}");
+            };
+            assert!(create.if_not_exists, "{dialect_type:?}: {sql}");
+            assert_eq!(create.object_id_args.as_deref(), Some("'t', 'U'"));
+            assert_eq!(create.columns.len(), 1, "{dialect_type:?}: {sql}");
+        }
+    }
+
+    assert_eq!(
+        round_trip_tsql("IF OBJECT_ID('tempdb..#t', 'U') IS NULL CREATE TABLE #t (a INT)"),
+        "IF OBJECT_ID('tempdb..#t', 'U') IS NULL CREATE TABLE #t (a INTEGER)"
+    );
+
+    for (target, expected) in [
+        (DialectType::DuckDB, "CREATE TABLE IF NOT EXISTS t (a INT)"),
+        (
+            DialectType::PostgreSQL,
+            "CREATE TABLE IF NOT EXISTS t (a INT)",
+        ),
+        (
+            DialectType::SQLite,
+            "CREATE TABLE IF NOT EXISTS t (a INTEGER)",
+        ),
+    ] {
+        assert_eq!(
+            transpile(
+                "IF OBJECT_ID('t', 'U') IS NULL CREATE TABLE t (a INT)",
+                DialectType::TSQL,
+                target,
+            )
+            .unwrap(),
+            [expected],
+            "{target:?}"
+        );
+    }
+}
+
+#[test]
+fn tsql_if_object_id_is_not_null_drop_table_still_parses_as_drop_if_exists() {
+    let statements = parse(
+        "IF OBJECT_ID('t', 'U') IS NOT NULL DROP TABLE t",
+        DialectType::TSQL,
+    )
+    .unwrap();
+    let Expression::DropTable(drop) = &statements[0] else {
+        panic!("expected DROP TABLE");
+    };
+    assert!(drop.if_exists);
+    assert_eq!(drop.object_id_args.as_deref(), Some("'t', 'U'"));
+    assert_eq!(
+        transpile(
+            "IF OBJECT_ID('t', 'U') IS NOT NULL DROP TABLE t",
+            DialectType::TSQL,
+            DialectType::DuckDB,
+        )
+        .unwrap(),
+        ["DROP TABLE IF EXISTS t"]
+    );
+}

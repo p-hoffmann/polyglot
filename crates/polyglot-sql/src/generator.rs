@@ -9365,6 +9365,27 @@ impl Generator {
     fn generate_create_table(&mut self, ct: &CreateTable) -> Result<()> {
         Self::validate_hana_create_table(ct, self.config.dialect.unwrap_or_default())?;
 
+        // TSQL: IF OBJECT_ID(...) IS NULL CREATE TABLE ...
+        if let (true, Some(object_id_args)) = (ct.if_not_exists, &ct.object_id_args) {
+            if matches!(
+                self.config.dialect,
+                Some(crate::dialects::DialectType::TSQL)
+                    | Some(crate::dialects::DialectType::Fabric)
+            ) {
+                self.write_keyword("IF OBJECT_ID");
+                self.write("(");
+                self.write(object_id_args);
+                self.write(")");
+                self.write_space();
+                self.write_keyword("IS NULL");
+                self.write_space();
+                let mut unguarded = ct.clone();
+                unguarded.if_not_exists = false;
+                unguarded.object_id_args = None;
+                return self.generate_create_table(&unguarded);
+            }
+        }
+
         // Athena: Determine if this is Hive-style DDL or Trino-style DML
         // CREATE TABLE AS SELECT uses Trino (double quotes)
         // CREATE TABLE (without AS SELECT) and CREATE EXTERNAL TABLE use Hive (backticks)
