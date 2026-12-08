@@ -3095,6 +3095,10 @@ pub fn ensure_bools(expr: Expression) -> Result<Expression> {
 /// ensure_bool_condition to their WHEN conditions. This ensures that
 /// `CASE WHEN TRUE` becomes `CASE WHEN (1 = 1)` etc.
 fn ensure_bools_in_value_context(expr: Expression) -> Expression {
+    crate::stack::maybe_grow(|| ensure_bools_in_value_context_inner(expr))
+}
+
+fn ensure_bools_in_value_context_inner(expr: Expression) -> Expression {
     match expr {
         Expression::Case(mut case) => {
             let is_simple_case = case.operand.is_some();
@@ -3306,6 +3310,10 @@ fn wrap_neq_zero(expr: Expression) -> Expression {
 /// Non-boolean expressions (columns, literals, casts, function calls, etc.)
 /// are wrapped with `<> 0`. Boolean literals are converted to `(1 = 1)` or `(1 = 0)`.
 pub(crate) fn ensure_bool_condition(expr: Expression) -> Expression {
+    crate::stack::maybe_grow(|| ensure_bool_condition_inner(expr))
+}
+
+fn ensure_bool_condition_inner(expr: Expression) -> Expression {
     match expr {
         // For AND/OR, recursively process children
         Expression::And(op) => {

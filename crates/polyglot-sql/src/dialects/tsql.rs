@@ -1747,6 +1747,16 @@ impl TSQLDialect {
         outer_qualifier: Option<&Identifier>,
         under_not: bool,
     ) -> Expression {
+        crate::stack::maybe_grow(|| {
+            Self::rewrite_tuple_in_subquery_predicates_inner(expr, outer_qualifier, under_not)
+        })
+    }
+
+    fn rewrite_tuple_in_subquery_predicates_inner(
+        expr: Expression,
+        outer_qualifier: Option<&Identifier>,
+        under_not: bool,
+    ) -> Expression {
         match expr {
             Expression::In(in_expr) if !under_not => {
                 let in_expr = *in_expr;

@@ -61,6 +61,7 @@ pub mod schema;
 pub mod scope;
 #[cfg(any(feature = "ast-tools", feature = "generate", feature = "semantic"))]
 mod set_operation;
+mod stack;
 #[cfg(feature = "time")]
 pub mod time;
 pub mod tokens;

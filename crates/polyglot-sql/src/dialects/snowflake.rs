@@ -119,7 +119,7 @@ impl DialectImpl for SnowflakeDialect {
     #[cfg(feature = "transpile")]
 
     fn transform_expr(&self, expr: Expression) -> Result<Expression> {
-        match expr {
+        crate::stack::maybe_grow(|| match expr {
             // ===== Data Type Mappings =====
             Expression::DataType(dt) => self.transform_data_type(dt),
 
@@ -1236,7 +1236,7 @@ impl DialectImpl for SnowflakeDialect {
 
             // Pass through everything else
             _ => Ok(expr),
-        }
+        })
     }
 }
 
