@@ -92,7 +92,14 @@ where
     target_os = "wasi",
     polyglot_sql_ast_derive::deserialize_payloads_with("deserialize_expression_payload")
 )]
-#[derive(polyglot_sql_ast_derive::AstNode, Debug, Clone, PartialEq, Serialize, Deserialize)]
+// `Clone` and `PartialEq` grow the stack at each level (see `crate::stack`).
+#[derive(
+    polyglot_sql_ast_derive::AstNode,
+    polyglot_sql_ast_derive::StackGrowingCloneEq,
+    Debug,
+    Serialize,
+    Deserialize,
+)]
 #[cfg_attr(feature = "bindings", derive(TS))]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "bindings", ts(export))]

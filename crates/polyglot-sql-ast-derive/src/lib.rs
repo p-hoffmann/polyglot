@@ -40,6 +40,84 @@ pub fn deserialize_payloads_with(attribute: TokenStream, item: TokenStream) -> T
     quote!(#input).into()
 }
 
+/// `Clone` and `PartialEq` for a recursive enum, with each level run through
+/// `crate::stack::maybe_grow`, so that cloning or comparing a deeply nested tree
+/// cannot overflow the stack (the derived impls recurse without growing it).
+#[proc_macro_derive(StackGrowingCloneEq)]
+pub fn derive_stack_growing_clone_eq(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    let name = &input.ident;
+    let Data::Enum(data) = &input.data else {
+        return syn::Error::new_spanned(&input, "expected an enum")
+            .to_compile_error()
+            .into();
+    };
+    let mut clone_arms = Vec::new();
+    let mut eq_arms = Vec::new();
+    for variant in &data.variants {
+        let v = &variant.ident;
+        match &variant.fields {
+            Fields::Unit => {
+                clone_arms.push(quote!(Self::#v => Self::#v));
+                eq_arms.push(quote!((Self::#v, Self::#v) => true));
+            }
+            Fields::Unnamed(fields) => {
+                let a: Vec<_> = (0..fields.unnamed.len())
+                    .map(|i| format_ident!("a{}", i))
+                    .collect();
+                let b: Vec<_> = (0..fields.unnamed.len())
+                    .map(|i| format_ident!("b{}", i))
+                    .collect();
+                clone_arms.push(quote!(
+                    Self::#v(#(#a),*) => Self::#v(#(::core::clone::Clone::clone(#a)),*)
+                ));
+                eq_arms.push(quote!(
+                    (Self::#v(#(#a),*), Self::#v(#(#b),*)) => true #(&& #a == #b)*
+                ));
+            }
+            Fields::Named(fields) => {
+                let f: Vec<_> = fields
+                    .named
+                    .iter()
+                    .map(|f| f.ident.clone().unwrap())
+                    .collect();
+                let a: Vec<_> = f.iter().map(|f| format_ident!("a_{}", f)).collect();
+                let b: Vec<_> = f.iter().map(|f| format_ident!("b_{}", f)).collect();
+                clone_arms.push(quote!(
+                    Self::#v { #(#f: #a),* } => Self::#v { #(#f: ::core::clone::Clone::clone(#a)),* }
+                ));
+                eq_arms.push(quote!(
+                    (Self::#v { #(#f: #a),* }, Self::#v { #(#f: #b),* }) => true #(&& #a == #b)*
+                ));
+            }
+        }
+    }
+    let other = if data.variants.len() > 1 {
+        quote!(_ => false,)
+    } else {
+        quote!()
+    };
+    quote! {
+        impl ::core::clone::Clone for #name {
+            fn clone(&self) -> Self {
+                crate::stack::maybe_grow(|| match self {
+                    #(#clone_arms,)*
+                })
+            }
+        }
+
+        impl ::core::cmp::PartialEq for #name {
+            fn eq(&self, other: &Self) -> bool {
+                crate::stack::maybe_grow(|| match (self, other) {
+                    #(#eq_arms,)*
+                    #other
+                })
+            }
+        }
+    }
+    .into()
+}
+
 #[proc_macro_derive(AstNode, attributes(ast))]
 /// Derive immutable and mutable expression-child visitors for an AST payload.
 pub fn derive_ast_node(input: TokenStream) -> TokenStream {
