@@ -3314,40 +3314,36 @@ pub(crate) fn ensure_bool_condition(expr: Expression) -> Expression {
 }
 
 fn ensure_bool_condition_inner(expr: Expression) -> Expression {
+    // The operands are moved, not cloned: a clone at each level of a deep chain keeps a copy of
+    // every prefix alive, quadratic in its length.
+    fn take(e: &mut Expression) -> Expression {
+        std::mem::replace(e, Expression::Null(crate::expressions::Null))
+    }
     match expr {
         // For AND/OR, recursively process children
-        Expression::And(op) => {
-            let new_op = BinaryOp {
-                left: ensure_bool_condition(op.left.clone()),
-                right: ensure_bool_condition(op.right.clone()),
-                left_comments: op.left_comments.clone(),
-                operator_comments: op.operator_comments.clone(),
-                trailing_comments: op.trailing_comments.clone(),
-                inferred_type: None,
-            };
-            Expression::And(Box::new(new_op))
+        Expression::And(mut op) => {
+            op.left = ensure_bool_condition(take(&mut op.left));
+            op.right = ensure_bool_condition(take(&mut op.right));
+            op.inferred_type = None;
+            Expression::And(op)
         }
-        Expression::Or(op) => {
-            let new_op = BinaryOp {
-                left: ensure_bool_condition(op.left.clone()),
-                right: ensure_bool_condition(op.right.clone()),
-                left_comments: op.left_comments.clone(),
-                operator_comments: op.operator_comments.clone(),
-                trailing_comments: op.trailing_comments.clone(),
-                inferred_type: None,
-            };
-            Expression::Or(Box::new(new_op))
+        Expression::Or(mut op) => {
+            op.left = ensure_bool_condition(take(&mut op.left));
+            op.right = ensure_bool_condition(take(&mut op.right));
+            op.inferred_type = None;
+            Expression::Or(op)
         }
         // For NOT, recursively process the inner expression
-        Expression::Not(op) => Expression::Not(Box::new(crate::expressions::UnaryOp {
-            this: ensure_bool_condition(op.this.clone()),
-            inferred_type: None,
-        })),
+        Expression::Not(mut op) => {
+            op.this = ensure_bool_condition(take(&mut op.this));
+            op.inferred_type = None;
+            Expression::Not(op)
+        }
         // For Paren, recurse into inner expression
-        Expression::Paren(paren) => Expression::Paren(Box::new(crate::expressions::Paren {
-            this: ensure_bool_condition(paren.this.clone()),
-            trailing_comments: paren.trailing_comments.clone(),
-        })),
+        Expression::Paren(mut paren) => {
+            paren.this = ensure_bool_condition(take(&mut paren.this));
+            Expression::Paren(paren)
+        }
         // Boolean literals: true -> (1 = 1), false -> (1 = 0)
         Expression::Boolean(BooleanLiteral { value: true }) => {
             Expression::Paren(Box::new(crate::expressions::Paren {
