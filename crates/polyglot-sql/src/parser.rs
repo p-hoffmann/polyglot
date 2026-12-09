@@ -31753,42 +31753,28 @@ impl Parser {
         Ok(Self::maybe_rebalance_boolean_chain(left, true))
     }
 
-    /// Rebalance AND/OR chains into a balanced tree when no connector comments are present.
-    /// This keeps connector chain depth logarithmic for very large predicates.
+    /// Rebalance AND/OR chains into a balanced tree, keeping each connector's comments on it.
+    /// This keeps connector chain depth logarithmic for very large predicates, with or without
+    /// comments; the terms and connectors keep their order, so the SQL generated is the same.
     fn maybe_rebalance_boolean_chain(expr: Expression, is_and: bool) -> Expression {
         if !Self::should_rebalance_boolean_chain(&expr, is_and) {
             return expr;
         }
 
-        let terms = Self::flatten_boolean_terms_owned(expr, is_and);
-        if terms.len() <= 2 {
-            return Self::build_balanced_boolean_tree(terms, is_and);
-        }
-
-        Self::build_balanced_boolean_tree(terms, is_and)
+        let (terms, connectors) = Self::flatten_boolean_chain_owned(expr, is_and);
+        Self::build_balanced_boolean_tree(terms, connectors, is_and)
     }
 
+    /// Whether `expr` is a chain of more than two terms whose connectors carry no trailing
+    /// comments (which would move with the connector's right operand).
     fn should_rebalance_boolean_chain(expr: &Expression, is_and: bool) -> bool {
         let mut leaf_count = 0usize;
         let mut stack = vec![expr];
 
         while let Some(node) = stack.pop() {
             match (is_and, node) {
-                (true, Expression::And(op)) => {
-                    if !op.left_comments.is_empty()
-                        || !op.operator_comments.is_empty()
-                        || !op.trailing_comments.is_empty()
-                    {
-                        return false;
-                    }
-                    stack.push(&op.right);
-                    stack.push(&op.left);
-                }
-                (false, Expression::Or(op)) => {
-                    if !op.left_comments.is_empty()
-                        || !op.operator_comments.is_empty()
-                        || !op.trailing_comments.is_empty()
-                    {
+                (true, Expression::And(op)) | (false, Expression::Or(op)) => {
+                    if !op.trailing_comments.is_empty() {
                         return false;
                     }
                     stack.push(&op.right);
@@ -31801,53 +31787,76 @@ impl Parser {
         leaf_count > 2
     }
 
-    fn flatten_boolean_terms_owned(expr: Expression, is_and: bool) -> Vec<Expression> {
+    /// The terms of a chain in order, and the connectors between them (term `i` and `i + 1`
+    /// are joined by connector `i`), each with its comments.
+    fn flatten_boolean_chain_owned(
+        expr: Expression,
+        is_and: bool,
+    ) -> (Vec<Expression>, Vec<Box<BinaryOp>>) {
+        enum Item {
+            Node(Expression),
+            Connector(Box<BinaryOp>),
+        }
         let mut terms = Vec::new();
-        let mut stack = vec![expr];
+        let mut connectors = Vec::new();
+        let mut stack = vec![Item::Node(expr)];
 
-        while let Some(node) = stack.pop() {
-            match (is_and, node) {
-                (true, Expression::And(op)) => {
-                    stack.push(op.right);
-                    stack.push(op.left);
-                }
-                (false, Expression::Or(op)) => {
-                    stack.push(op.right);
-                    stack.push(op.left);
-                }
-                (_, other) => terms.push(other),
+        while let Some(item) = stack.pop() {
+            match item {
+                Item::Node(node) => match (is_and, node) {
+                    (true, Expression::And(mut op)) | (false, Expression::Or(mut op)) => {
+                        let left = std::mem::replace(&mut op.left, Expression::Null(Null));
+                        let right = std::mem::replace(&mut op.right, Expression::Null(Null));
+                        stack.push(Item::Node(right));
+                        stack.push(Item::Connector(op));
+                        stack.push(Item::Node(left));
+                    }
+                    (_, other) => terms.push(other),
+                },
+                Item::Connector(op) => connectors.push(op),
             }
         }
 
-        terms
+        (terms, connectors)
     }
 
-    fn build_balanced_boolean_tree(mut terms: Vec<Expression>, is_and: bool) -> Expression {
-        if terms.is_empty() {
+    /// A balanced tree over `terms`, joined in order by `connectors` (one fewer than terms).
+    fn build_balanced_boolean_tree(
+        terms: Vec<Expression>,
+        connectors: Vec<Box<BinaryOp>>,
+        is_and: bool,
+    ) -> Expression {
+        fn build(
+            terms: &mut std::vec::IntoIter<Expression>,
+            connectors: &mut std::vec::IntoIter<Box<BinaryOp>>,
+            count: usize,
+            is_and: bool,
+        ) -> Expression {
+            if count == 1 {
+                return terms.next().unwrap_or(Expression::Null(Null));
+            }
+            let half = count / 2;
+            let left = build(terms, connectors, half, is_and);
+            let mut op = connectors.next().expect("one connector between two terms");
+            op.left = left;
+            op.right = build(terms, connectors, count - half, is_and);
+            if is_and {
+                Expression::And(op)
+            } else {
+                Expression::Or(op)
+            }
+        }
+
+        let count = terms.len();
+        if count == 0 {
             return Expression::Null(Null);
         }
-
-        while terms.len() > 1 {
-            let mut next = Vec::with_capacity((terms.len() + 1) / 2);
-            let mut iter = terms.into_iter();
-
-            while let Some(left) = iter.next() {
-                if let Some(right) = iter.next() {
-                    let combined = if is_and {
-                        Expression::And(Box::new(BinaryOp::new(left, right)))
-                    } else {
-                        Expression::Or(Box::new(BinaryOp::new(left, right)))
-                    };
-                    next.push(combined);
-                } else {
-                    next.push(left);
-                }
-            }
-
-            terms = next;
-        }
-
-        terms.pop().unwrap_or(Expression::Null(Null))
+        build(
+            &mut terms.into_iter(),
+            &mut connectors.into_iter(),
+            count,
+            is_and,
+        )
     }
 
     /// Parse NOT expressions
@@ -69725,6 +69734,52 @@ mod tests {
             "Expected balanced boolean tree depth, got {}",
             depth
         );
+    }
+
+    #[test]
+    fn test_parse_balances_commented_boolean_chains_and_keeps_their_sql() {
+        for (keyword, is_and) in [("AND", true), ("OR", false)] {
+            for comment in [" /* c */", " --c\n"] {
+                let chain = |terms: usize| {
+                    let mut sql = String::from("SELECT 1 WHERE a = 0");
+                    for i in 1..terms {
+                        if i == 1 || i == terms / 2 {
+                            sql.push_str(comment);
+                        }
+                        sql.push_str(&format!(" {keyword} a = {i}"));
+                    }
+                    sql
+                };
+                let condition = |sql: &str| {
+                    let result = Parser::parse_sql(sql).unwrap();
+                    let select = result[0].as_select().unwrap();
+                    select.where_clause.as_ref().unwrap().this.clone()
+                };
+
+                let depth = condition(&chain(4096)).tree_depth();
+                assert!(depth < 128, "{keyword}{comment:?}: depth {depth}");
+
+                // The balanced tree generates the same SQL as the left-deep chain it replaced.
+                let sql = chain(9);
+                let balanced = condition(&sql);
+                let (terms, connectors) =
+                    Parser::flatten_boolean_chain_owned(balanced.clone(), is_and);
+                assert_eq!((terms.len(), connectors.len()), (9, 8));
+                let mut terms = terms.into_iter();
+                let mut left_deep = terms.next().unwrap();
+                for (mut op, right) in connectors.into_iter().zip(terms) {
+                    op.left = left_deep;
+                    op.right = right;
+                    left_deep = if is_and {
+                        Expression::And(op)
+                    } else {
+                        Expression::Or(op)
+                    };
+                }
+                let generated = crate::Generator::sql(&balanced).unwrap();
+                assert_eq!(generated, crate::Generator::sql(&left_deep).unwrap());
+            }
+        }
     }
 
     #[test]
