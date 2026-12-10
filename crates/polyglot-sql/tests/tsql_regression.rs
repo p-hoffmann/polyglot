@@ -3597,3 +3597,64 @@ fn tsql_if_object_id_guard_with_multi_statement_block_is_not_collapsed() {
         );
     }
 }
+
+#[test]
+fn tsql_minvalue_maxvalue_and_temp_are_relation_aliases() {
+    // MINVALUE, MAXVALUE and TEMP/TEMPORARY are non-reserved: OHDSI WebAPI uses them as
+    // implicit table aliases and as column qualifiers.
+    let cases = [
+        ("minvalue", "SELECT MinValue.x FROM t MinValue"),
+        ("maxvalue", "SELECT MaxValue.x FROM t MaxValue"),
+        ("temp", "SELECT temp.x FROM t temp"),
+        ("temporary", "SELECT temporary.x FROM t temporary"),
+        (
+            "minvalue",
+            "SELECT cast(CASE WHEN ar1.analysis_id = 3 THEN ar1.stratum_1 ELSE null END AS INT) \
+             - MinValue.MinValue AS intervalIndex \
+             FROM (SELECT * FROM s.achilles_results WHERE analysis_id = 3) ar1, \
+             (SELECT min(cast(CASE WHEN analysis_id = 3 THEN stratum_1 ELSE null END AS INT)) AS MinValue \
+             FROM s.achilles_results WHERE analysis_id = 3) MinValue, \
+             (SELECT count_value FROM s.achilles_results WHERE analysis_id = 1) denom \
+             ORDER BY ar1.stratum_1 ASC",
+        ),
+        (
+            "temp",
+            "SELECT c.concept_id, temp.n FROM concept c \
+             JOIN (SELECT concept_id, COUNT(*) AS n FROM (SELECT concept_id FROM x) y \
+             GROUP BY concept_id) temp ON c.concept_id = temp.concept_id",
+        ),
+    ];
+    let targets = [
+        DialectType::TSQL,
+        DialectType::PostgreSQL,
+        DialectType::Oracle,
+        DialectType::Spark,
+        DialectType::BigQuery,
+        DialectType::Snowflake,
+        DialectType::Redshift,
+        DialectType::DuckDB,
+        DialectType::SQLite,
+    ];
+    for (alias, sql) in cases {
+        for target in targets {
+            let out = transpile(sql, DialectType::TSQL, target)
+                .unwrap_or_else(|e| panic!("{target:?}: {sql}: {e}"));
+            assert_eq!(out.len(), 1, "{target:?}: {out:?}");
+            let out = &out[0];
+            println!("{target:?}: {out}");
+            parse(out, target).unwrap_or_else(|e| panic!("{target:?}: {out}: {e}"));
+            // Unquoted (or quoted where the target reserves the word), as qualifier and alias.
+            let lower = out.to_ascii_lowercase().replace(['"', '`', '[', ']'], "");
+            assert!(
+                lower.contains(&format!("{alias}.")),
+                "{target:?}: lost qualifier in {out}"
+            );
+            assert!(
+                lower.contains(&format!(" {alias} "))
+                    || lower.contains(&format!(" {alias},"))
+                    || lower.ends_with(&format!(" {alias}")),
+                "{target:?}: lost alias in {out}"
+            );
+        }
+    }
+}

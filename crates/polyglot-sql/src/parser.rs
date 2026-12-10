@@ -50203,6 +50203,12 @@ impl Parser {
                 && !(self.check_identifier("POSITIONAL") && self.check_next(TokenType::Join)))
             || self.is_command_keyword_as_alias()
             || dialect_keyword_alias
+            // Non-reserved DDL words (CREATE TEMP TABLE, sequence MINVALUE/MAXVALUE) never
+            // continue a relation, so they are plain aliases here: FROM (...) MinValue, JOIN t temp.
+            || matches!(
+                self.peek().token_type,
+                TokenType::Temporary | TokenType::Minvalue | TokenType::Maxvalue
+            )
             // PIVOT/UNPIVOT can be aliases when not followed by clause-starting tokens.
             || (self.check(TokenType::Pivot) && !self.check_next(TokenType::LParen))
             || (self.check(TokenType::Unpivot) && !self.is_unpivot_clause_start())
