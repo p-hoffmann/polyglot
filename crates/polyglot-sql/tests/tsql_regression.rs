@@ -3658,3 +3658,77 @@ fn tsql_minvalue_maxvalue_and_temp_are_relation_aliases() {
         }
     }
 }
+
+#[test]
+fn tsql_accepts_postgres_cast_syntax() {
+    // OHDSI SQL is T-SQL flavoured but HADES packages also send PostgreSQL-native casts
+    // (DatabaseConnector's data hash query): `x::type` and `<type> 'literal'` must parse
+    // and come out as ordinary casts in every target.
+    let cases = [
+        "SELECT a::bigint, float8 '0', CAST(b AS INT)::text FROM t",
+        "SELECT int8 '1', bigint '2', numeric '2.5', text 'x', boolean 'true', \
+         date '2020-01-01', timestamp '2020-01-01 00:00:00' FROM t",
+        "SELECT relname AS table_name, \
+         (CASE WHEN c.reltuples < 0 THEN NULL \
+         WHEN c.relpages = 0 THEN float8 '0' \
+         ELSE c.reltuples / c.relpages END \
+         * (pg_catalog.pg_relation_size(c.oid) \
+         / pg_catalog.current_setting('block_size')::int))::bigint AS row_count \
+         FROM pg_catalog.pg_class c \
+         INNER JOIN pg_catalog.pg_namespace ns ON c.relnamespace = ns.oid \
+         WHERE LOWER(nspname) = 'cdm' AND c.relkind IN ('r', 't', 'f', 'p')",
+    ];
+    let targets = [
+        DialectType::PostgreSQL,
+        DialectType::TSQL,
+        DialectType::Oracle,
+        DialectType::Spark,
+        DialectType::BigQuery,
+        DialectType::Snowflake,
+        DialectType::Redshift,
+        DialectType::DuckDB,
+        DialectType::SQLite,
+    ];
+    for sql in cases {
+        for target in targets {
+            let out = transpile(sql, DialectType::TSQL, target)
+                .unwrap_or_else(|e| panic!("{target:?}: {sql}: {e}"));
+            assert_eq!(out.len(), 1, "{target:?}: {out:?}");
+            let out = &out[0];
+            println!("{target:?}: {out}");
+            parse(out, target).unwrap_or_else(|e| panic!("{target:?}: {out}: {e}"));
+            assert!(
+                !out.to_ascii_lowercase().contains("float8"),
+                "{target:?}: float8 not mapped to a portable type in {out}"
+            );
+        }
+    }
+    let pg = transpile(cases[0], DialectType::TSQL, DialectType::PostgreSQL).unwrap();
+    let pg = pg[0].to_ascii_uppercase();
+    assert!(pg.contains("BIGINT"), "{pg}");
+    assert!(pg.contains("'0' AS DOUBLE PRECISION"), "{pg}");
+    // `::text` arrives as T-SQL's TEXT, which the T-SQL normalisation spells VARCHAR(MAX).
+    assert!(pg.contains("AS VARCHAR(MAX)"), "{pg}");
+
+    // T-SQL's own `::` (static methods of CLR types) must keep parsing.
+    for sql in [
+        "SELECT geography::Point(47.65, -122.34, 4326)",
+        "SELECT geography::STGeomFromText('POINT(-122.34 47.65)', 4326)",
+        "SELECT hierarchyid::GetRoot()",
+    ] {
+        let out = transpile(sql, DialectType::TSQL, DialectType::TSQL)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        println!("TSQL: {}", out[0]);
+        assert_eq!(out[0], sql);
+    }
+    // Parameterised types after `::` are still casts.
+    let pg = transpile(
+        "SELECT a::decimal(10, 2), b::varchar(20), c::nvarchar(20) FROM t",
+        DialectType::TSQL,
+        DialectType::PostgreSQL,
+    )
+    .unwrap();
+    println!("PostgreSQL: {}", pg[0]);
+    assert!(!pg[0].contains("::"), "{}", pg[0]);
+    assert!(pg[0].contains("CAST(a AS DECIMAL(10, 2))"), "{}", pg[0]);
+}

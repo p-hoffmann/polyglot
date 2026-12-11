@@ -33788,6 +33788,36 @@ impl Parser {
             == Some(crate::dialects::DialectType::DuckDB)
             && DataType::from_unsigned_name(&type_name).is_some());
 
+        // OHDSI SQL is T-SQL flavoured, but callers also send PostgreSQL-native typed
+        // literals such as `float8 '0'`. Accept the common PostgreSQL scalar type names and
+        // map them to portable types so every target gets its own cast syntax.
+        let tsql_postgres_type = if self.config.dialect == Some(crate::dialects::DialectType::TSQL)
+        {
+            match type_name.as_str() {
+                "FLOAT8" => Some(DataType::Double {
+                    precision: None,
+                    scale: None,
+                }),
+                "FLOAT4" => Some(DataType::Float {
+                    precision: None,
+                    scale: None,
+                    real_spelling: true,
+                }),
+                "INT8" | "BIGINT" => Some(DataType::BigInt { length: None }),
+                "INT4" => Some(DataType::Int {
+                    length: None,
+                    integer_spelling: false,
+                }),
+                "INT2" => Some(DataType::SmallInt { length: None }),
+                "TEXT" => Some(DataType::Text),
+                "BOOLEAN" | "BOOL" => Some(DataType::Boolean),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let is_type_literal_type = is_type_literal_type || tsql_postgres_type.is_some();
+
         if !is_type_literal_type {
             return Ok(None);
         }
@@ -33811,7 +33841,9 @@ impl Parser {
         self.skip();
 
         // Try to parse the data type from the name
-        let data_type = match self.parse_data_type_from_name(&type_name) {
+        let data_type = match tsql_postgres_type
+            .map_or_else(|| self.parse_data_type_from_name(&type_name), Ok)
+        {
             Ok(dt) => dt,
             Err(_) => {
                 // If we can't parse the type, backtrack
@@ -33856,6 +33888,25 @@ impl Parser {
             default: None,
             inferred_type: None,
         }))))
+    }
+
+    /// T-SQL `type::Method(args)` calls a static method of a CLR type, e.g.
+    /// `geography::Point(...)` or `hierarchyid::GetRoot()`. Positioned after `::`: a name that is
+    /// not a data type, followed by `(`, is such a call rather than a PostgreSQL-style cast.
+    fn is_tsql_static_method_call(&self) -> bool {
+        self.config.dialect == Some(crate::dialects::DialectType::TSQL)
+            && (self.check(TokenType::Identifier) || self.check(TokenType::Var))
+            && self.check_next(TokenType::LParen)
+            && !self.is_type_keyword()
+            && !convert_name_is_known_custom(&self.peek_text().to_ascii_uppercase())
+    }
+
+    fn parse_tsql_static_method_call(&mut self, this: Expression) -> Result<Expression> {
+        let method = self.parse_primary()?;
+        Ok(Expression::ScopeResolution(Box::new(ScopeResolution {
+            this: Some(Box::new(this)),
+            expression: Box::new(method),
+        })))
     }
 
     /// Try to parse type shorthand CAST: INT 1, VARCHAR 'x', STRING 'x', TEXT 'y', etc.
@@ -34257,6 +34308,10 @@ impl Parser {
                         this: expr,
                         to,
                     }));
+                    continue;
+                }
+                if self.is_tsql_static_method_call() {
+                    expr = self.parse_tsql_static_method_call(expr)?;
                     continue;
                 }
                 let data_type = self.parse_data_type_for_cast()?;
@@ -44480,6 +44535,10 @@ impl Parser {
                             this: expr,
                             to,
                         }));
+                        continue;
+                    }
+                    if self.is_tsql_static_method_call() {
+                        expr = self.parse_tsql_static_method_call(expr)?;
                         continue;
                     }
                     // Use parse_data_type_for_cast to avoid consuming subscripts as array dimensions

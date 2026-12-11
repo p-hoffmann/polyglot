@@ -41239,7 +41239,20 @@ impl Generator {
             self.generate_expression(this)?;
             self.write("::");
         }
+        let start = self.output.len();
         self.generate_expression(&e.expression)?;
+        // T-SQL CLR static method names (geography::Point) are case-sensitive: keep the
+        // spelling instead of the normalised function-name case.
+        if let Expression::Function(f) = e.expression.as_ref() {
+            let end = start + f.name.len();
+            if self
+                .output
+                .get(start..end)
+                .is_some_and(|written| written.eq_ignore_ascii_case(&f.name))
+            {
+                self.output.replace_range(start..end, &f.name);
+            }
+        }
         Ok(())
     }
 
