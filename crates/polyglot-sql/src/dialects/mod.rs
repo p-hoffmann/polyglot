@@ -10660,7 +10660,11 @@ mod tests {
                 false,
                 false,
             ),
-            ("SELECT COALESCE(CAST(x AS INT), 0) FROM t", false, false),
+            (
+                "SELECT COALESCE(CAST(x AS SMALLINT), 0) FROM t",
+                false,
+                false,
+            ),
             ("SELECT MY_UDF(a) FROM t", false, false),
             (r#"SELECT "my_udf"(a) FROM t"#, false, false),
             (
@@ -10735,7 +10739,7 @@ mod tests {
         ] {
             for sql in [
                 "SELECT COALESCE(ADD_MONTHS_LAST(d, 1), d) FROM t",
-                "SELECT COALESCE(CAST(x AS INT), 0) FROM t",
+                "SELECT COALESCE(CAST(x AS SMALLINT), 0) FROM t",
                 "SELECT COALESCE(JSON_VALUE(j, '$.a'), 'x') FROM t",
                 "CREATE TABLE t (x SMALLDECIMAL ARRAY)",
                 "ALTER TABLE t ADD (x SMALLDECIMAL ARRAY)",
