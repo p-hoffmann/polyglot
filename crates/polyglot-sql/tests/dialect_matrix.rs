@@ -5573,7 +5573,11 @@ mod hana_regressions {
             TypeAnnotator::new(None, Some(DialectType::HANA)).annotate(call),
             Some(polyglot_sql::expressions::DataType::Int { .. })
         ));
-        for dialect in [DialectType::HANA, DialectType::PostgreSQL] {
+        // A quoted HANA call keeps its source so that other targets can reject it.
+        for (dialect, source) in [
+            (DialectType::HANA, Some(DialectType::HANA)),
+            (DialectType::PostgreSQL, None),
+        ] {
             let ast = Dialect::get(dialect)
                 .parse(r#"SELECT "f"(x) FROM t"#)
                 .unwrap()
@@ -5582,11 +5586,7 @@ mod hana_regressions {
                 .dfs()
                 .find(|e| matches!(e, Expression::Function(_)))
                 .unwrap();
-            assert_eq!(
-                call.source_dialect(),
-                None,
-                "quoted UDFs are not native built-ins"
-            );
+            assert_eq!(call.source_dialect(), source, "{dialect:?}");
         }
     }
 
