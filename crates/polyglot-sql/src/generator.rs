@@ -280,6 +280,10 @@ enum HanaFunctionMapping {
     CompletedUnits(&'static str),
     DatePart(&'static str),
     UtcTimestamp,
+    /// CONTAINS(column, search, FUZZY(…)) as a case-insensitive substring match.
+    Contains,
+    /// The first argument as written (SNIPPETS).
+    Argument,
 }
 
 enum HanaTypeMapping<'a> {
@@ -2697,7 +2701,16 @@ impl Generator {
             Expression::StorageProperty(_) => {
                 "HANA storage property has no verified target mapping"
             }
-            Expression::Hint(_) => "Optimizer hint has no verified target mapping",
+            // A HANA query hint only steers the optimizer; it is dropped.
+            Expression::Hint(_) => return Ok(()),
+            Expression::RegexpLike(r)
+                if r.options
+                    .as_ref()
+                    .is_some_and(|o| o.source_name == "LIKE_REGEXPR") =>
+            {
+                Self::hana_like_regexpr(r, target)?;
+                return Ok(());
+            }
             Expression::JSONValue(_)
             | Expression::JSONTable(_)
             | Expression::JSONColumnDef(_)
@@ -5100,7 +5113,6 @@ impl Generator {
         if target != DialectType::HANA
             && (select.result_serialization.is_some()
                 || select.query_collation.is_some()
-                || !select.query_hints.is_empty()
                 || select.total_rowcount
                 || select.locks.iter().any(|lock| lock.ignore_locked))
         {
@@ -6464,7 +6476,7 @@ impl Generator {
                 self.write(" WITH COLLATION ");
                 self.generate_identifier(collation)?;
             }
-            if !select.query_hints.is_empty() {
+            if !select.query_hints.is_empty() && self.config.dialect == Some(DialectType::HANA) {
                 self.write(" WITH HINT (");
                 for (i, hint) in select.query_hints.iter().enumerate() {
                     if i > 0 {
@@ -9374,6 +9386,19 @@ impl Generator {
         if table.source_dialect != Some(DialectType::HANA) || target == DialectType::HANA {
             return Ok(());
         }
+        if table
+            .table_modifier
+            .as_deref()
+            .is_some_and(Self::hana_local_temporary)
+        {
+            if Self::hana_postgres_or_duckdb(target) {
+                return Ok(());
+            }
+            return Err(Self::hana_unsupported_for_target(
+                target,
+                "HANA local temporary table has no verified target mapping",
+            ));
+        }
         if table.table_modifier.as_ref().is_some_and(|m| {
             m.split_whitespace()
                 .any(|p| matches!(p, "COLUMN" | "ROW" | "LOCAL" | "GLOBAL"))
@@ -9386,8 +9411,28 @@ impl Generator {
         Ok(())
     }
 
+    /// HANA's session-local temporary table, in either store.
+    fn hana_local_temporary(modifier: &str) -> bool {
+        matches!(
+            modifier,
+            "LOCAL TEMPORARY" | "LOCAL TEMPORARY COLUMN" | "LOCAL TEMPORARY ROW"
+        )
+    }
+
     fn generate_create_table(&mut self, ct: &CreateTable) -> Result<()> {
         Self::validate_hana_create_table(ct, self.config.dialect.unwrap_or_default())?;
+        if ct.source_dialect == Some(DialectType::HANA)
+            && self.config.dialect != Some(DialectType::HANA)
+            && ct
+                .table_modifier
+                .as_deref()
+                .is_some_and(Self::hana_local_temporary)
+        {
+            let mut temporary = ct.clone();
+            temporary.table_modifier = None;
+            temporary.temporary = true;
+            return self.generate_create_table(&temporary);
+        }
 
         // TSQL: IF OBJECT_ID(...) IS NULL CREATE TABLE ...
         if let (true, Some(object_id_args)) = (ct.if_not_exists, &ct.object_id_args) {
@@ -17959,6 +18004,18 @@ impl Generator {
     ) -> Result<()> {
         use crate::dialects::DialectType;
 
+        // A HANA local temporary table name (`#t`, read as `#T`) is no unquoted name elsewhere.
+        if !id.quoted
+            && id.name.starts_with('#')
+            && self.config.source_dialect == Some(DialectType::HANA)
+            && self.config.dialect != Some(DialectType::HANA)
+        {
+            let mut quoted = id.clone();
+            quoted.name = id.name.to_uppercase();
+            quoted.quoted = true;
+            return self.generate_identifier_with_index_suffix(&quoted, index_suffix);
+        }
+
         let name = &id.name;
 
         // For Athena, use backticks in Hive context, double quotes in Trino context
@@ -20402,6 +20459,11 @@ impl Generator {
 
     fn generate_source_regex(&mut self, expr: &Expression, options: &RegexOptions) -> Result<()> {
         if self.config.dialect != Some(DialectType::HANA) {
+            if let Expression::RegexpLike(regex) = expr {
+                if options.source_name == "LIKE_REGEXPR" {
+                    return self.generate_hana_like_regexpr(regex, options.negated);
+                }
+            }
             return Err(self.hana_unsupported(
                 "Regular-expression source semantics have no verified target mapping",
             ));
@@ -20492,6 +20554,126 @@ impl Generator {
         if !predicate {
             self.write(")");
         }
+        Ok(())
+    }
+
+    /// Whether `LIKE_REGEXPR` maps to the target, and whether it is case-insensitive. The
+    /// pattern must be a literal whose syntax PCRE (HANA), PostgreSQL's AREs and RE2 (DuckDB)
+    /// read alike; the only flag is `'i'`.
+    fn hana_like_regexpr(regex: &RegexpFunc, target: DialectType) -> Result<bool> {
+        let unsupported = || {
+            Self::hana_unsupported_for_target(
+                target,
+                "HANA LIKE_REGEXPR: no verified mapping for this pattern or flag",
+            )
+        };
+        if !Self::hana_postgres_or_duckdb(target) {
+            return Err(unsupported());
+        }
+        let portable = matches!(&regex.pattern, Expression::Literal(l)
+            if matches!(l.as_ref(), Literal::String(p) if Self::hana_portable_regex(p)));
+        if !portable {
+            return Err(unsupported());
+        }
+        match &regex.flags {
+            None => Ok(false),
+            Some(Expression::Literal(l)) if matches!(l.as_ref(), Literal::String(f) if f == "i") => {
+                Ok(true)
+            }
+            Some(_) => Err(unsupported()),
+        }
+    }
+
+    /// A regular expression that matches the same strings in PCRE, PostgreSQL ARE and RE2:
+    /// no escape but of punctuation, no `(?` construct, no bracket class names, collating
+    /// elements or equivalence classes, no possessive quantifier, and bounds `{n}`, `{n,}`,
+    /// `{n,m}` up to 255.
+    fn hana_portable_regex(pattern: &str) -> bool {
+        let chars: Vec<char> = pattern.chars().collect();
+        let mut i = 0;
+        let mut in_class = false;
+        let mut after_quantifier = false;
+        while i < chars.len() {
+            let c = chars[i];
+            let quantifier = !in_class && matches!(c, '*' | '+' | '?' | '{');
+            if after_quantifier && c == '+' {
+                return false;
+            }
+            match c {
+                '\\' => {
+                    if !chars.get(i + 1).is_some_and(|n| n.is_ascii_punctuation()) {
+                        return false;
+                    }
+                    i += 1;
+                }
+                '[' if in_class => {
+                    if matches!(chars.get(i + 1), Some(':' | '.' | '=')) {
+                        return false;
+                    }
+                }
+                '[' => {
+                    in_class = true;
+                    if chars.get(i + 1) == Some(&'^') {
+                        i += 1;
+                    }
+                    if chars.get(i + 1) == Some(&']') {
+                        i += 1;
+                    }
+                }
+                ']' if in_class => in_class = false,
+                '(' if !in_class && chars.get(i + 1) == Some(&'?') => return false,
+                '{' if !in_class => {
+                    let Some(len) = chars[i + 1..].iter().position(|&c| c == '}') else {
+                        return false;
+                    };
+                    let bound: String = chars[i + 1..i + 1 + len].iter().collect();
+                    let (low, high) = bound
+                        .split_once(',')
+                        .unwrap_or((bound.as_str(), bound.as_str()));
+                    let count = |s: &str| {
+                        !s.is_empty()
+                            && s.bytes().all(|b| b.is_ascii_digit())
+                            && s.parse::<u32>().is_ok_and(|n| n <= 255)
+                    };
+                    if !count(low) || !(high.is_empty() || count(high)) {
+                        return false;
+                    }
+                    i += len + 1;
+                }
+                '}' if !in_class => return false,
+                _ => {}
+            }
+            after_quantifier = quantifier;
+            i += 1;
+        }
+        !in_class
+    }
+
+    fn generate_hana_like_regexpr(&mut self, regex: &RegexpFunc, negated: bool) -> Result<()> {
+        let target = self.config.dialect.unwrap_or_default();
+        let case_insensitive = Self::hana_like_regexpr(regex, target)?;
+        // HANA matches anywhere in the value's string form, as `~` and REGEXP_MATCHES do.
+        self.write(if negated { "(NOT " } else { "(" });
+        if target == DialectType::PostgreSQL {
+            self.write("CAST(");
+            self.generate_expression(&regex.this)?;
+            self.write(if case_insensitive {
+                " AS VARCHAR) ~* "
+            } else {
+                " AS VARCHAR) ~ "
+            });
+            self.generate_expression(&regex.pattern)?;
+        } else {
+            self.write("REGEXP_MATCHES(CAST(");
+            self.generate_expression(&regex.this)?;
+            self.write(" AS VARCHAR), ");
+            self.generate_expression(&regex.pattern)?;
+            if case_insensitive {
+                self.write(", 'i'");
+            }
+            self.write(")");
+        }
+        self.write(")");
         Ok(())
     }
 
@@ -20892,8 +21074,35 @@ impl Generator {
             ("MONTH", 1) => M::DatePart("MONTH"),
             ("DAYOFMONTH", 1) => M::DatePart("DAY"),
             ("CURRENT_UTCTIMESTAMP", 0) => M::UtcTimestamp,
+            ("CONTAINS", 3) if Self::hana_contains_search(args) => M::Contains,
+            ("SNIPPETS", 1) => M::Argument,
             _ => return None,
         })
+    }
+
+    /// `CONTAINS(column, search, FUZZY(…))` on one column with a non-empty search.
+    fn hana_contains_search(args: &[Expression]) -> bool {
+        let [column, search, mode] = args else {
+            return false;
+        };
+        matches!(column, Expression::Column(_))
+            && !matches!(search, Expression::Literal(l)
+                if matches!(l.as_ref(), Literal::String(s) | Literal::NationalString(s) if s.is_empty()))
+            && matches!(mode, Expression::Function(f)
+                if f.source_dialect == Some(DialectType::HANA)
+                    && !f.quoted
+                    && f.name.eq_ignore_ascii_case("FUZZY")
+                    && (1..=2).contains(&f.args.len()))
+    }
+
+    /// The column and search of a HANA CONTAINS call with a verified mapping; its FUZZY
+    /// specification is not translated.
+    #[cfg(feature = "transpile")]
+    pub(crate) fn hana_contains_operands(function: &Function) -> Option<&[Expression]> {
+        (function.source_dialect == Some(DialectType::HANA)
+            && function.name.eq_ignore_ascii_case("CONTAINS")
+            && Self::hana_contains_search(&function.args))
+        .then(|| &function.args[..2])
     }
 
     fn hana_function_named(expr: &Expression, names: &[&str], arity: usize) -> bool {
@@ -21164,6 +21373,15 @@ impl Generator {
             HanaFunctionMapping::UtcTimestamp => {
                 self.write("CAST(CURRENT_TIMESTAMP AT TIME ZONE 'UTC' AS TIMESTAMP)");
             }
+            HanaFunctionMapping::Contains => {
+                // Case-insensitive substring: `%` and `_` in the search are text.
+                self.write("(STRPOS(LOWER(CAST(");
+                self.generate_expression(&args[0])?;
+                self.write(" AS VARCHAR)), LOWER(");
+                self.generate_expression(&args[1])?;
+                self.write(")) > 0)");
+            }
+            HanaFunctionMapping::Argument => return self.generate_expression(&args[0]),
         }
         Ok(())
     }

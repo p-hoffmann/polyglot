@@ -1,8 +1,11 @@
-//! Lower HANA system relations while respecting lexical CTE scope.
+//! Lower HANA system relations while respecting lexical CTE scope, sequence calls, and
+//! `UPSERT … WITH PRIMARY KEY` for targets with `INSERT … ON CONFLICT`.
 
 use crate::dialects::DialectType;
 use crate::error::{Error, Result};
 use crate::expressions::*;
+use crate::traversal::ExpressionWalk;
+use std::collections::BTreeMap;
 
 fn is_name(identifier: &Identifier, name: &str) -> bool {
     if identifier.quoted {
@@ -46,6 +49,33 @@ fn visit(expression: &mut Expression, shadowed: bool, target: DialectType) -> Re
 }
 
 fn visit_inner(expression: &mut Expression, mut shadowed: bool, target: DialectType) -> Result<()> {
+    if let Some((path, function)) = sequence_reference(expression) {
+        // PostgreSQL and DuckDB read the sequence name from a string, with identifier rules.
+        let name = path
+            .iter()
+            .map(|part| {
+                if part.quoted {
+                    format!("\"{}\"", part.name.replace('"', "\"\""))
+                } else {
+                    part.name.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(".");
+        *expression = Expression::Function(Box::new(Function::new(
+            function,
+            vec![Expression::string(name)],
+        )));
+        return Ok(());
+    }
+    if let Expression::Select(select) = expression {
+        // Hints are dropped. Validation has rejected the other HANA query options, so the
+        // query loses its source binding and gets the ordinary target rewrites.
+        if !select.query_hints.is_empty() {
+            select.query_hints.clear();
+            select.source_dialect = None;
+        }
+    }
     if let Expression::Dot(dot) = expression {
         if matches!(&dot.this, Expression::Column(column)
             if is_name(&column.name, "DUMMY") && column.table.as_ref().is_some_and(|name| is_name(name, "SYS")))
@@ -148,4 +178,183 @@ fn visit_inner(expression: &mut Expression, mut shadowed: bool, target: DialectT
         *slot = with;
     }
     result
+}
+
+/// `seq.NEXTVAL` or `schema.seq.NEXTVAL` (and CURRVAL): the sequence's qualified name and the
+/// function.
+pub(in crate::dialects) fn sequence_reference(
+    expression: &Expression,
+) -> Option<(Vec<Identifier>, &'static str)> {
+    let (field, path) = match expression {
+        Expression::Column(column) => (&column.name, vec![column.table.clone()?]),
+        Expression::Dot(dot) => match &dot.this {
+            Expression::Column(column) => {
+                let mut path: Vec<Identifier> = column.table.iter().cloned().collect();
+                path.push(column.name.clone());
+                (&dot.field, path)
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if field.quoted {
+        return None;
+    }
+    if field.name.eq_ignore_ascii_case("NEXTVAL") {
+        Some((path, "NEXTVAL"))
+    } else if field.name.eq_ignore_ascii_case("CURRVAL") {
+        Some((path, "CURRVAL"))
+    } else {
+        None
+    }
+}
+
+/// Lower-case names and aliases of the tables and derived tables in `expression`.
+pub(in crate::dialects) fn relation_names(expression: &Expression) -> Vec<String> {
+    let mut names = Vec::new();
+    for node in expression.dfs() {
+        match node {
+            Expression::Table(table) => {
+                names.push(table.name.name.to_ascii_lowercase());
+                if let Some(alias) = &table.alias {
+                    names.push(alias.name.to_ascii_lowercase());
+                }
+            }
+            Expression::Subquery(subquery) => {
+                if let Some(alias) = &subquery.alias {
+                    names.push(alias.name.to_ascii_lowercase());
+                }
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
+/// `UPSERT t (cols) VALUES (row) WITH PRIMARY KEY` as `INSERT … ON CONFLICT (keys) DO UPDATE`
+/// on PostgreSQL, DuckDB and SQLite, when `keys` names the key columns of `t`. Anything else
+/// stays an UPSERT, which has no mapping.
+pub(in crate::dialects) fn lower_upsert(
+    expression: Expression,
+    keys: &BTreeMap<String, Vec<String>>,
+    target: DialectType,
+) -> Result<Expression> {
+    let Expression::Upsert(upsert) = expression else {
+        return Ok(expression);
+    };
+    let key_names = keys
+        .iter()
+        .find(|(table, _)| is_name(&upsert.table.name, table))
+        .map(|(_, columns)| columns);
+    let Some(key_names) = key_names.filter(|_| {
+        matches!(
+            target,
+            DialectType::PostgreSQL | DialectType::DuckDB | DialectType::SQLite
+        )
+    }) else {
+        return Ok(Expression::Upsert(upsert));
+    };
+    let unsupported =
+        |what: String| Error::unsupported(format!("HANA UPSERT {what}"), target.to_string());
+    if !upsert.primary_key
+        || upsert.condition.is_some()
+        || upsert.partition.is_some()
+        || upsert.columns.is_empty()
+        || key_names.is_empty()
+    {
+        return Err(unsupported(
+            "needs WITH PRIMARY KEY, a column list and key columns".to_owned(),
+        ));
+    }
+    let row = match &upsert.source {
+        Expression::Values(values)
+            if values.expressions.len() == 1
+                && values.alias.is_none()
+                && values.expressions[0].expressions.len() == upsert.columns.len() =>
+        {
+            values.expressions[0].expressions.clone()
+        }
+        _ => {
+            return Err(unsupported(
+                "needs one VALUES row for its column list".to_owned(),
+            ))
+        }
+    };
+    let mut conflict_keys = Vec::new();
+    for key in key_names {
+        let column = upsert
+            .columns
+            .iter()
+            .find(|column| is_name(column, key))
+            .ok_or_else(|| unsupported(format!("key column {key} is not in its column list")))?;
+        conflict_keys.push(Expression::Identifier(column.clone()));
+    }
+    let updates: Vec<Expression> = upsert
+        .columns
+        .iter()
+        .filter(|column| !key_names.iter().any(|key| is_name(column, key)))
+        .map(|column| {
+            let excluded = Expression::boxed_column(Column {
+                name: column.clone(),
+                table: Some(Identifier::new("EXCLUDED")),
+                join_mark: false,
+                trailing_comments: Vec::new(),
+                span: None,
+                inferred_type: None,
+            });
+            Expression::Eq(Box::new(BinaryOp::new(
+                Expression::Identifier(column.clone()),
+                excluded,
+            )))
+        })
+        .collect();
+    let action = if updates.is_empty() {
+        Expression::Identifier(Identifier::new("NOTHING"))
+    } else {
+        Expression::Tuple(Box::new(Tuple {
+            expressions: updates,
+        }))
+    };
+    let on_conflict = Expression::OnConflict(Box::new(OnConflict {
+        duplicate: None,
+        expressions: Vec::new(),
+        action: Some(Box::new(action)),
+        conflict_keys: Some(Box::new(Expression::Tuple(Box::new(Tuple {
+            expressions: conflict_keys,
+        })))),
+        index_predicate: None,
+        constraint: None,
+        where_: None,
+    }));
+    let upsert = *upsert;
+    Ok(Expression::Insert(Box::new(Insert {
+        table: upsert.table,
+        columns: upsert.columns,
+        values: vec![row],
+        query: None,
+        overwrite: false,
+        partition: Vec::new(),
+        directory: None,
+        returning: Vec::new(),
+        output: None,
+        on_conflict: Some(Box::new(on_conflict)),
+        leading_comments: Vec::new(),
+        if_exists: false,
+        with: None,
+        ignore: false,
+        source_alias: None,
+        alias: None,
+        alias_explicit_as: false,
+        default_values: false,
+        by_name: false,
+        conflict_action: None,
+        is_replace: false,
+        replace_where: None,
+        replace_using: Vec::new(),
+        source: None,
+        hint: None,
+        function_target: None,
+        partition_by: None,
+        settings: Vec::new(),
+    })))
 }

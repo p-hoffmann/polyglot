@@ -3815,6 +3815,15 @@ impl Dialect {
             .into_iter()
             .map(|expr| {
                 let expr = if track { normalization::sqlite_placeholder_indices(expr)? } else { expr };
+                let expr = if self.dialect_type == DialectType::HANA {
+                    normalization::hana::lower_upsert(
+                        expr,
+                        &opts.hana_upsert_keys,
+                        target_dialect.generator_config.dialect.unwrap_or_default(),
+                    )?
+                } else {
+                    expr
+                };
                 // Reject unsupported source semantics before normalization can
                 // erase them. This AST-only pass shares conversion decisions with
                 // the generator and never renders throwaway SQL.
@@ -4690,10 +4699,32 @@ impl Dialect {
         if source != DialectType::HANA || target == DialectType::HANA {
             return Ok(());
         }
+        let mut relations = None;
         let mut pending = vec![expression];
         while let Some(node) = pending.pop() {
             if node.source_dialect() == Some(DialectType::HANA) {
                 Generator::validate_hana_source_node(node, target)?;
+            }
+            if let Some((path, _)) = normalization::hana::sequence_reference(node) {
+                let relations = relations
+                    .get_or_insert_with(|| normalization::hana::relation_names(expression));
+                let name = path.last().map(|n| n.name.to_ascii_lowercase());
+                // `x.NEXTVAL` names a column when `x` is a table in the statement.
+                let ambiguous = name.is_some_and(|n| relations.contains(&n));
+                if ambiguous || !matches!(target, DialectType::PostgreSQL | DialectType::DuckDB) {
+                    return Err(crate::error::Error::unsupported(
+                        "HANA sequence NEXTVAL/CURRVAL has no verified mapping here",
+                        target.to_string(),
+                    ));
+                }
+                continue;
+            }
+            if let Expression::Function(f) = node {
+                // The FUZZY specification of a mapped CONTAINS is not translated.
+                if let Some(operands) = Generator::hana_contains_operands(f) {
+                    pending.extend(operands);
+                    continue;
+                }
             }
             // Calls to schema objects and syntax HANA does not have (accepted by the
             // shared parser) have no verified meaning on any target.
