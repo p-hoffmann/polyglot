@@ -234,6 +234,16 @@ enum TsqlDatePart {
     Unsupported(String),
 }
 
+#[derive(Clone, Copy)]
+enum HanaIntegerInput {
+    /// An integer literal, converted as is.
+    Integer,
+    /// An exact numeric value, truncated like HANA.
+    Exact,
+    /// Any other value (column, numeric string), truncated through an exact type.
+    Any,
+}
+
 // Validated conversion decisions shared by rendering and source checks.
 enum HanaFunctionMapping {
     Coalesce,
@@ -20732,17 +20742,25 @@ impl Generator {
             )
     }
 
-    /// Return whether truncation is needed before an integer conversion.
-    fn hana_integer_cast(cast: &Cast, name: &str, target: DialectType) -> Result<bool> {
+    /// Return how the input must be truncated before an integer conversion.
+    fn hana_integer_cast(cast: &Cast, name: &str, target: DialectType) -> Result<HanaIntegerInput> {
         let integer = Self::hana_integer(&cast.this);
         let tinyint_fits = name != "TINYINT"
             || target == DialectType::DuckDB
             || integer.is_some_and(|n| (0..=255).contains(&n));
+        let plain = cast.format.is_none() && cast.default.is_none();
+        if integer.is_none()
+            && !Self::hana_exact_numeric(&cast.this)
+            && name == "INT"
+            && plain
+            && Self::hana_postgres_or_duckdb(target)
+        {
+            return Ok(HanaIntegerInput::Any);
+        }
         if !Self::hana_numeric_target(target)
             || !tinyint_fits
             || !Self::hana_exact_numeric(&cast.this)
-            || cast.format.is_some()
-            || cast.default.is_some()
+            || !plain
         {
             return Err(Self::hana_unsupported_for_target(
                 target,
@@ -20751,31 +20769,46 @@ impl Generator {
                 ),
             ));
         }
-        Ok(integer.is_none())
+        Ok(if integer.is_some() {
+            HanaIntegerInput::Integer
+        } else {
+            HanaIntegerInput::Exact
+        })
     }
 
     fn generate_hana_integer_cast(&mut self, cast: &Cast, name: &str) -> Result<()> {
         let target = self.config.dialect.unwrap_or_default();
-        let truncate = Self::hana_integer_cast(cast, name, target)?;
+        let input = Self::hana_integer_cast(cast, name, target)?;
         self.write("CAST(");
-        if truncate {
-            self.write(
-                if matches!(
-                    target,
-                    DialectType::Trino
-                        | DialectType::Presto
-                        | DialectType::Athena
-                        | DialectType::Dune
-                ) {
-                    "TRUNCATE("
+        match input {
+            HanaIntegerInput::Integer => self.generate_expression(&cast.this)?,
+            HanaIntegerInput::Exact => {
+                self.write(
+                    if matches!(
+                        target,
+                        DialectType::Trino
+                            | DialectType::Presto
+                            | DialectType::Athena
+                            | DialectType::Dune
+                    ) {
+                        "TRUNCATE("
+                    } else {
+                        "TRUNC("
+                    },
+                );
+                self.generate_expression(&cast.this)?;
+                self.write(")");
+            }
+            // As TO_INTEGER: truncate in an exact type that also accepts numeric strings.
+            HanaIntegerInput::Any => {
+                self.write("TRUNC(CAST(");
+                self.generate_expression(&cast.this)?;
+                self.write(if target == DialectType::PostgreSQL {
+                    " AS NUMERIC))"
                 } else {
-                    "TRUNC("
-                },
-            );
-        }
-        self.generate_expression(&cast.this)?;
-        if truncate {
-            self.write(")");
+                    " AS DECIMAL(38, 18)))"
+                });
+            }
         }
         self.write(" AS ");
         self.write(match name {
@@ -20993,12 +21026,21 @@ impl Generator {
     }
 
     /// STRING_AGG skips NULL input and returns NULL for no input on HANA, PostgreSQL and DuckDB.
+    /// MEDIAN averages the two middle values of an even count, as PERCENTILE_CONT(0.5) does.
     fn hana_aggregate_supported(function: &AggregateFunction, target: DialectType) -> bool {
-        Self::hana_postgres_or_duckdb(target)
-            && function.name.eq_ignore_ascii_case("STRING_AGG")
-            && function.args.len() == 2
-            && function.limit.is_none()
-            && function.ignore_nulls.is_none()
+        if !Self::hana_postgres_or_duckdb(target)
+            || function.limit.is_some()
+            || function.ignore_nulls.is_some()
+        {
+            return false;
+        }
+        if function.name.eq_ignore_ascii_case("MEDIAN") {
+            return function.args.len() == 1
+                && !function.distinct
+                && function.filter.is_none()
+                && function.order_by.is_empty();
+        }
+        function.name.eq_ignore_ascii_case("STRING_AGG") && function.args.len() == 2
     }
 
     fn hana_postgres_or_duckdb(target: DialectType) -> bool {
@@ -21032,7 +21074,7 @@ impl Generator {
         Some(match (name, args.len()) {
             ("UPPER" | "LOWER" | "ABS" | "FLOOR" | "CEIL" | "LENGTH", 1)
             | ("ROUND", 1 | 2)
-            | ("CURRENT_DATE", 0) => M::Same,
+            | ("CURRENT_DATE" | "CURRENT_USER", 0) => M::Same,
             ("LEFT", 2) if Self::hana_integer(&args[1]).is_some_and(|n| n >= 0) => M::Same,
             ("TO_DATE", 1) => M::Cast("DATE"),
             ("TO_TIMESTAMP", 1) => M::Cast("TIMESTAMP"),
@@ -22588,7 +22630,17 @@ impl Generator {
         if func.source_dialect == Some(DialectType::HANA)
             && self.config.dialect != Some(DialectType::HANA)
         {
-            if Self::hana_aggregate_supported(func, self.config.dialect.unwrap_or_default()) {
+            let target = self.config.dialect.unwrap_or_default();
+            if Self::hana_aggregate_supported(func, target)
+                && func.name.eq_ignore_ascii_case("MEDIAN")
+                && target == DialectType::PostgreSQL
+            {
+                self.write("PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY ");
+                self.generate_expression(&func.args[0])?;
+                self.write(")");
+                return Ok(());
+            }
+            if Self::hana_aggregate_supported(func, target) {
                 let mut func = func.clone();
                 func.source_dialect = None;
                 return self.generate_aggregate_function(&func);
@@ -22743,7 +22795,19 @@ impl Generator {
         Ok(())
     }
 
+    /// PostgreSQL has no window form of PERCENTILE_CONT, the mapping of HANA MEDIAN.
+    pub(crate) fn hana_windowed_median(wf: &WindowFunction, target: DialectType) -> bool {
+        target == DialectType::PostgreSQL
+            && matches!(&wf.this, Expression::AggregateFunction(f)
+                if f.source_dialect == Some(DialectType::HANA) && f.name.eq_ignore_ascii_case("MEDIAN"))
+    }
+
     fn generate_window_function(&mut self, wf: &WindowFunction) -> Result<()> {
+        if Self::hana_windowed_median(wf, self.config.dialect.unwrap_or_default()) {
+            return Err(self.hana_unsupported(
+                "HANA MEDIAN as a window function has no verified target mapping",
+            ));
+        }
         self.generate_expression(&wf.this)?;
 
         // Generate KEEP clause if present (Oracle KEEP (DENSE_RANK FIRST|LAST ORDER BY ...))

@@ -4737,6 +4737,9 @@ impl Dialect {
                     Some("Schema-qualified function call")
                 }
                 Expression::Cast(c) if c.double_colon_syntax => Some(":: cast"),
+                Expression::WindowFunction(w) if Generator::hana_windowed_median(w, target) => {
+                    Some("MEDIAN as a window function")
+                }
                 Expression::Subscript(_) | Expression::ArraySlice(_) | Expression::Slice(_) => {
                     Some("Array subscript or slice")
                 }
