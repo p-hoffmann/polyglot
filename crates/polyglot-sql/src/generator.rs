@@ -236,7 +236,6 @@ enum TsqlDatePart {
 
 // Validated conversion decisions shared by rendering and source checks.
 enum HanaFunctionMapping {
-    Quoted,
     Coalesce,
     Locate {
         start: i64,
@@ -270,7 +269,11 @@ enum HanaFunctionMapping {
         precision: usize,
         scale: usize,
     },
-    AddInterval(&'static str),
+    AddInterval {
+        unit: &'static str,
+        /// The first argument is statically a DATE, which HANA returns as a DATE.
+        date: bool,
+    },
     DaysBetween,
     SecondsBetween,
     /// Completed months or years, as HANA's MONTHS_BETWEEN and YEARS_BETWEEN count them.
@@ -2661,6 +2664,7 @@ impl Generator {
                             Self::hana_decimal_cast(c, hana_type, target)?;
                         }
                         _ => {
+                            Self::hana_cast_type_check(hana_type, target)?;
                             Self::hana_type_mapping(hana_type, target)?;
                         }
                     }
@@ -19539,6 +19543,7 @@ impl Generator {
                 ) {
                     return self.generate_hana_integer_cast(cast, &hana_type.name);
                 }
+                Self::hana_cast_type_check(hana_type, self.config.dialect.unwrap_or_default())?;
                 if hana_type.name == "DECIMAL" {
                     let (precision, scale) = Self::hana_decimal_cast(
                         cast,
@@ -20675,10 +20680,10 @@ impl Generator {
         function: &Function,
         target: DialectType,
     ) -> Result<HanaFunctionMapping> {
-        if function.quoted {
-            return Ok(HanaFunctionMapping::Quoted);
-        }
-        let name = if function.name.bytes().any(|c| c.is_ascii_lowercase()) {
+        // A quoted name is case-sensitive in HANA; only its exact spelling can match.
+        let name = if function.quoted {
+            Cow::Borrowed(function.name.as_str())
+        } else if function.name.bytes().any(|c| c.is_ascii_lowercase()) {
             Cow::Owned(function.name.to_ascii_uppercase())
         } else {
             Cow::Borrowed(function.name.as_str())
@@ -20849,7 +20854,12 @@ impl Generator {
             ("LEFT", 2) if Self::hana_integer(&args[1]).is_some_and(|n| n >= 0) => M::Same,
             ("TO_DATE", 1) => M::Cast("DATE"),
             ("TO_TIMESTAMP", 1) => M::Cast("TIMESTAMP"),
-            ("TO_VARCHAR" | "TO_NVARCHAR" | "TO_NCLOB", 1) => M::Cast("VARCHAR"),
+            // HANA renders a TIMESTAMP with seven fractional digits; a DATE as on the targets.
+            ("TO_VARCHAR" | "TO_NVARCHAR" | "TO_NCLOB", 1)
+                if !Self::hana_static_timestamp(&args[0]) =>
+            {
+                M::Cast("VARCHAR")
+            }
             ("TO_DOUBLE", 1) => M::Cast(if postgres {
                 "DOUBLE PRECISION"
             } else {
@@ -20862,10 +20872,18 @@ impl Generator {
             }
             ("TO_INTEGER", 1) => M::IntegerCast("INT"),
             ("TO_BIGINT", 1) => M::IntegerCast("BIGINT"),
-            ("ADD_DAYS", 2) => M::AddInterval("DAY"),
-            ("ADD_MONTHS", 2) => M::AddInterval("MONTH"),
-            ("ADD_YEARS", 2) => M::AddInterval("YEAR"),
-            ("ADD_SECONDS", 2) => M::AddInterval("SECOND"),
+            ("ADD_DAYS" | "ADD_MONTHS" | "ADD_YEARS", 2) => M::AddInterval {
+                unit: match name {
+                    "ADD_DAYS" => "DAY",
+                    "ADD_MONTHS" => "MONTH",
+                    _ => "YEAR",
+                },
+                date: Self::hana_static_date(&args[0]),
+            },
+            ("ADD_SECONDS", 2) => M::AddInterval {
+                unit: "SECOND",
+                date: false,
+            },
             ("DAYS_BETWEEN", 2) => M::DaysBetween,
             ("SECONDS_BETWEEN", 2) => M::SecondsBetween,
             ("MONTHS_BETWEEN", 2) => M::CompletedUnits("MONTH"),
@@ -20876,6 +20894,63 @@ impl Generator {
             ("CURRENT_UTCTIMESTAMP", 0) => M::UtcTimestamp,
             _ => return None,
         })
+    }
+
+    fn hana_function_named(expr: &Expression, names: &[&str], arity: usize) -> bool {
+        matches!(expr, Expression::Function(f)
+            if f.source_dialect == Some(DialectType::HANA)
+                && !f.quoted
+                && f.args.len() == arity
+                && names.iter().any(|n| f.name.eq_ignore_ascii_case(n)))
+    }
+
+    /// Whether HANA types `expr` as a DATE without looking at column types.
+    fn hana_static_date(expr: &Expression) -> bool {
+        match expr {
+            Expression::Cast(c) => matches!(c.to, DataType::Date),
+            Expression::Literal(l) => matches!(l.as_ref(), Literal::Date(_)),
+            Expression::Paren(p) => Self::hana_static_date(&p.this),
+            Expression::Function(f) => {
+                Self::hana_function_named(expr, &["TO_DATE"], 1)
+                    || Self::hana_function_named(expr, &["TO_DATE"], 2)
+                    || Self::hana_function_named(expr, &["CURRENT_DATE"], 0)
+                    || (Self::hana_function_named(
+                        expr,
+                        &["ADD_DAYS", "ADD_MONTHS", "ADD_YEARS"],
+                        2,
+                    ) && Self::hana_static_date(&f.args[0]))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether HANA types `expr` as a TIMESTAMP or SECONDDATE without looking at column types.
+    fn hana_static_timestamp(expr: &Expression) -> bool {
+        match expr {
+            Expression::Cast(c) => {
+                matches!(c.to, DataType::Timestamp { .. })
+                    || matches!(&c.to, DataType::Hana { hana_type }
+                        if matches!(hana_type.name.as_str(), "TIMESTAMP" | "SECONDDATE"))
+            }
+            Expression::Literal(l) => matches!(l.as_ref(), Literal::Timestamp(_)),
+            Expression::Paren(p) => Self::hana_static_timestamp(&p.this),
+            Expression::Function(f) => {
+                Self::hana_function_named(expr, &["TO_TIMESTAMP", "TO_SECONDDATE"], 1)
+                    || Self::hana_function_named(expr, &["TO_TIMESTAMP", "TO_SECONDDATE"], 2)
+                    || Self::hana_function_named(
+                        expr,
+                        &["CURRENT_TIMESTAMP", "CURRENT_UTCTIMESTAMP", "NOW"],
+                        0,
+                    )
+                    || Self::hana_function_named(expr, &["ADD_SECONDS"], 2)
+                    || (Self::hana_function_named(
+                        expr,
+                        &["ADD_DAYS", "ADD_MONTHS", "ADD_YEARS"],
+                        2,
+                    ) && Self::hana_static_timestamp(&f.args[0]))
+            }
+            _ => false,
+        }
     }
 
     /// Precision and scale of an exact numeric literal, as written.
@@ -20912,19 +20987,6 @@ impl Generator {
             DialectType::Trino | DialectType::Presto | DialectType::Athena | DialectType::Dune
         );
         match Self::hana_function_mapping(function, target)? {
-            HanaFunctionMapping::Quoted => {
-                let mut identifier = Identifier::new(&function.name);
-                identifier.quoted = true;
-                self.generate_identifier(&identifier)?;
-                self.write("(");
-                for (i, arg) in args.iter().enumerate() {
-                    if i > 0 {
-                        self.write(", ");
-                    }
-                    self.generate_expression(arg)?;
-                }
-                self.write(")");
-            }
             HanaFunctionMapping::Coalesce => return self.generate_vararg_func("COALESCE", args),
             HanaFunctionMapping::Locate { start, occurrence } => {
                 let haystack = self.generate_to_string(&args[0])?;
@@ -21031,7 +21093,7 @@ impl Generator {
                     self.write(if target == DialectType::PostgreSQL {
                         " AS NUMERIC))"
                     } else {
-                        " AS DECIMAL(38, 10)))"
+                        " AS DECIMAL(38, 18)))"
                     });
                 }
                 self.write(&format!(" AS {data_type})"));
@@ -21041,8 +21103,8 @@ impl Generator {
                 self.generate_expression(&args[0])?;
                 self.write(&format!(" AS DECIMAL({precision}, {scale}))"));
             }
-            HanaFunctionMapping::AddInterval(unit) => {
-                self.write("(");
+            HanaFunctionMapping::AddInterval { unit, date } => {
+                self.write(if date { "CAST((" } else { "(" });
                 self.generate_expression(&args[0])?;
                 if target == DialectType::PostgreSQL {
                     self.write(" + (");
@@ -21056,6 +21118,9 @@ impl Generator {
                     self.write(" + INTERVAL (");
                     self.generate_expression(&args[1])?;
                     self.write(&format!(") {unit})"));
+                }
+                if date {
+                    self.write(" AS DATE)");
                 }
             }
             HanaFunctionMapping::DaysBetween => {
@@ -21085,17 +21150,7 @@ impl Generator {
                 }
             }
             HanaFunctionMapping::CompletedUnits(unit) => {
-                if target == DialectType::PostgreSQL {
-                    self.write("CAST(");
-                    self.generate_hana_age_part("YEAR", args)?;
-                    if unit == "MONTH" {
-                        self.write(" * 12 + ");
-                        self.generate_hana_age_part("MONTH", args)?;
-                    }
-                    self.write(" AS INT)");
-                } else {
-                    self.generate_hana_date_sub(&unit.to_ascii_lowercase(), args)?;
-                }
+                self.generate_hana_completed_units(unit == "MONTH", args)?
             }
             HanaFunctionMapping::DatePart(part) => {
                 if target == DialectType::PostgreSQL {
@@ -21123,13 +21178,62 @@ impl Generator {
         Ok(())
     }
 
-    /// A field of PostgreSQL's AGE from `args[0]` to `args[1]` (completed units).
-    fn generate_hana_age_part(&mut self, part: &str, args: &[Expression]) -> Result<()> {
-        self.write(&format!("EXTRACT({part} FROM AGE(CAST("));
-        self.generate_expression(&args[1])?;
-        self.write(" AS TIMESTAMP), CAST(");
-        self.generate_expression(&args[0])?;
-        self.write(" AS TIMESTAMP)))");
+    /// Completed months or years from `args[0]` to `args[1]`: a unit is complete once the
+    /// day of month (and for years the month) of the start is reached. Time of day is ignored.
+    /// The same SQL runs on PostgreSQL and DuckDB.
+    fn generate_hana_completed_units(&mut self, months: bool, args: &[Expression]) -> Result<()> {
+        let part = |gen: &mut Self, field: &str, arg: usize| -> Result<()> {
+            gen.write(&format!("EXTRACT({field} FROM CAST("));
+            gen.generate_expression(&args[arg])?;
+            gen.write(" AS DATE))");
+            Ok(())
+        };
+        // Day of month, or for years month * 100 + day of month.
+        let position = |gen: &mut Self, arg: usize| -> Result<()> {
+            if months {
+                return part(gen, "DAY", arg);
+            }
+            gen.write("(");
+            part(gen, "MONTH", arg)?;
+            gen.write(" * 100 + ");
+            part(gen, "DAY", arg)?;
+            gen.write(")");
+            Ok(())
+        };
+        let date = |gen: &mut Self, arg: usize| -> Result<()> {
+            gen.write("CAST(");
+            gen.generate_expression(&args[arg])?;
+            gen.write(" AS DATE)");
+            Ok(())
+        };
+        self.write("CAST((");
+        part(self, "YEAR", 1)?;
+        self.write(" - ");
+        part(self, "YEAR", 0)?;
+        self.write(")");
+        if months {
+            self.write(" * 12 + ");
+            part(self, "MONTH", 1)?;
+            self.write(" - ");
+            part(self, "MONTH", 0)?;
+        }
+        self.write(" - CASE WHEN ");
+        date(self, 1)?;
+        self.write(" >= ");
+        date(self, 0)?;
+        self.write(" AND ");
+        position(self, 1)?;
+        self.write(" < ");
+        position(self, 0)?;
+        self.write(" THEN 1 WHEN ");
+        date(self, 1)?;
+        self.write(" < ");
+        date(self, 0)?;
+        self.write(" AND ");
+        position(self, 1)?;
+        self.write(" > ");
+        position(self, 0)?;
+        self.write(" THEN -1 ELSE 0 END AS INT)");
         Ok(())
     }
 
@@ -21191,6 +21295,20 @@ impl Generator {
         Ok(())
     }
 
+    /// Conversions a CAST adds on top of the type mapping.
+    fn hana_cast_type_check(data_type: &HanaDataType, target: DialectType) -> Result<()> {
+        if target == DialectType::DuckDB
+            && matches!(data_type.name.as_str(), "NVARCHAR" | "VARCHAR")
+            && !data_type.parameters.is_empty()
+        {
+            return Err(Self::hana_unsupported_for_target(
+                target,
+                "HANA CAST to a VARCHAR length truncates; DuckDB does not",
+            ));
+        }
+        Ok(())
+    }
+
     fn hana_type_mapping(
         data_type: &HanaDataType,
         target: DialectType,
@@ -21204,8 +21322,9 @@ impl Generator {
             ("TIMESTAMP" | "SECONDDATE", []) if Self::hana_postgres_or_duckdb(target) => {
                 HanaTypeMapping::Name("TIMESTAMP")
             }
-            // DuckDB neither enforces nor truncates to a VARCHAR length.
-            ("NVARCHAR" | "VARCHAR", []) if target == DialectType::DuckDB => {
+            // DuckDB does not enforce a VARCHAR length; a CAST with a length is
+            // rejected separately (HANA truncates to it).
+            ("NVARCHAR" | "VARCHAR", [] | [_]) if target == DialectType::DuckDB => {
                 HanaTypeMapping::Name("VARCHAR")
             }
             ("NVARCHAR" | "VARCHAR", [] | [_]) if target == DialectType::PostgreSQL => {

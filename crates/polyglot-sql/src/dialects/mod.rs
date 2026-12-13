@@ -4678,6 +4678,28 @@ impl Dialect {
             if node.source_dialect() == Some(DialectType::HANA) {
                 Generator::validate_hana_source_node(node, target)?;
             }
+            // Calls to schema objects and syntax HANA does not have (accepted by the
+            // shared parser) have no verified meaning on any target.
+            let foreign = match node {
+                Expression::MethodCall(_) => Some("Schema-qualified function call"),
+                Expression::Function(f)
+                    if f.source_dialect.is_none()
+                        && (f.name.contains('.') || f.qualified_name.len() > 1) =>
+                {
+                    Some("Schema-qualified function call")
+                }
+                Expression::Cast(c) if c.double_colon_syntax => Some(":: cast"),
+                Expression::Subscript(_) | Expression::ArraySlice(_) | Expression::Slice(_) => {
+                    Some("Array subscript or slice")
+                }
+                _ => None,
+            };
+            if let Some(construct) = foreign {
+                return Err(crate::error::Error::unsupported(
+                    format!("{construct} read as HANA has no verified mapping"),
+                    target.to_string(),
+                ));
+            }
             // A supported outer call does not establish support for its arguments.
             // Types in column definitions, casts, routine signatures, etc. are
             // embedded syntax, not Expression children. Validate each type once,
@@ -10589,6 +10611,7 @@ mod tests {
             ),
             ("SELECT COALESCE(CAST(x AS INT), 0) FROM t", false, false),
             ("SELECT MY_UDF(a) FROM t", false, false),
+            (r#"SELECT "my_udf"(a) FROM t"#, false, false),
             (
                 "SELECT COALESCE(JSON_VALUE(j, '$.a'), 'x') FROM t",
                 false,

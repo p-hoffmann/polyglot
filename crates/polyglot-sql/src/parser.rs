@@ -40748,6 +40748,7 @@ impl Parser {
                 let mut identifier = Identifier::new(name);
                 identifier.quoted = true;
                 function.qualified_name = vec![identifier];
+                function.source_dialect = self.config.dialect;
             }
             return Ok(expression);
         }
