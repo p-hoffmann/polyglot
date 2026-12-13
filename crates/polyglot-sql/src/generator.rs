@@ -20611,7 +20611,10 @@ impl Generator {
             }
             match c {
                 '\\' => {
-                    if !chars.get(i + 1).is_some_and(|n| n.is_ascii_punctuation()) {
+                    if !chars
+                        .get(i + 1)
+                        .is_some_and(|n| n.is_ascii_punctuation() && *n != '_')
+                    {
                         return false;
                     }
                     i += 1;
@@ -21135,6 +21138,13 @@ impl Generator {
                     && !f.quoted
                     && f.name.eq_ignore_ascii_case("FUZZY")
                     && (1..=2).contains(&f.args.len()))
+    }
+
+    #[cfg(feature = "transpile")]
+    pub(crate) fn hana_snippets(function: &Function) -> bool {
+        function.source_dialect == Some(DialectType::HANA)
+            && !function.quoted
+            && function.name.eq_ignore_ascii_case("SNIPPETS")
     }
 
     /// The column and search of a HANA CONTAINS call with a verified mapping; its FUZZY
@@ -22631,16 +22641,13 @@ impl Generator {
             && self.config.dialect != Some(DialectType::HANA)
         {
             let target = self.config.dialect.unwrap_or_default();
-            if Self::hana_aggregate_supported(func, target)
-                && func.name.eq_ignore_ascii_case("MEDIAN")
-                && target == DialectType::PostgreSQL
-            {
-                self.write("PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY ");
-                self.generate_expression(&func.args[0])?;
-                self.write(")");
-                return Ok(());
-            }
             if Self::hana_aggregate_supported(func, target) {
+                if func.name.eq_ignore_ascii_case("MEDIAN") && target == DialectType::PostgreSQL {
+                    self.write("PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY ");
+                    self.generate_expression(&func.args[0])?;
+                    self.write(")");
+                    return Ok(());
+                }
                 let mut func = func.clone();
                 func.source_dialect = None;
                 return self.generate_aggregate_function(&func);

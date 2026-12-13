@@ -4700,12 +4700,14 @@ impl Dialect {
             return Ok(());
         }
         let mut relations = None;
+        let mut contains = None;
+        let mut next_values = std::collections::HashSet::new();
         let mut pending = vec![expression];
         while let Some(node) = pending.pop() {
             if node.source_dialect() == Some(DialectType::HANA) {
                 Generator::validate_hana_source_node(node, target)?;
             }
-            if let Some((path, _)) = normalization::hana::sequence_reference(node) {
+            if let Some((path, kind)) = normalization::hana::sequence_reference(node) {
                 let relations = relations
                     .get_or_insert_with(|| normalization::hana::relation_names(expression));
                 let name = path.last().map(|n| n.name.to_ascii_lowercase());
@@ -4717,6 +4719,24 @@ impl Dialect {
                         target.to_string(),
                     ));
                 }
+                // HANA advances a sequence once per row however often a statement reads
+                // NEXTVAL; the targets advance it on every call.
+                let key: Vec<String> = path
+                    .iter()
+                    .map(|p| {
+                        if p.quoted {
+                            p.name.clone()
+                        } else {
+                            p.name.to_ascii_uppercase()
+                        }
+                    })
+                    .collect();
+                if kind == "NEXTVAL" && !next_values.insert(key) {
+                    return Err(crate::error::Error::unsupported(
+                        "HANA NEXTVAL of one sequence read more than once in a statement",
+                        target.to_string(),
+                    ));
+                }
                 continue;
             }
             if let Expression::Function(f) = node {
@@ -4724,6 +4744,20 @@ impl Dialect {
                 if let Some(operands) = Generator::hana_contains_operands(f) {
                     pending.extend(operands);
                     continue;
+                }
+                // SNIPPETS reads the text a CONTAINS search matched.
+                if Generator::hana_snippets(f)
+                    && !*contains.get_or_insert_with(|| {
+                        expression.dfs().any(|n| {
+                            matches!(n, Expression::Function(c)
+                                if Generator::hana_contains_operands(c).is_some())
+                        })
+                    })
+                {
+                    return Err(crate::error::Error::unsupported(
+                        "HANA SNIPPETS without a CONTAINS search",
+                        target.to_string(),
+                    ));
                 }
             }
             // Calls to schema objects and syntax HANA does not have (accepted by the
