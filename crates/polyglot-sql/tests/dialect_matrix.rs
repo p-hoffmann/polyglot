@@ -6281,10 +6281,26 @@ mod hana_regressions {
             "UPSERT t (k, v) VALUES (1, 2) WITH PRIMARY KEY",
             "SELECT MEDIAN(DISTINCT x) FROM t",
             "SELECT CAST(x AS BIGINT) FROM t",
+            r"SELECT a FROM t WHERE s LIKE_REGEXPR 'a\_b'",
+            "SELECT seq.NEXTVAL, SEQ.nextval FROM DUMMY",
+            "SELECT SNIPPETS(s) FROM t",
         ] {
             for target in PREDICATE_TARGETS.into_iter().chain(OTHER_TARGETS) {
                 let result = hana.transpile(sql, target);
                 assert!(is_unsupported(&result), "{sql} -> {target:?}: {result:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn distinct_sequences_and_escaped_punctuation_still_map() {
+        let hana = Dialect::get(DialectType::HANA);
+        for target in PREDICATE_TARGETS {
+            for sql in [
+                "SELECT seq.NEXTVAL, other.NEXTVAL, seq.CURRVAL FROM DUMMY",
+                r"SELECT a FROM t WHERE s LIKE_REGEXPR 'a\.b\-c'",
+            ] {
+                assert!(hana.transpile(sql, target).is_ok(), "{sql} -> {target:?}");
             }
         }
     }
