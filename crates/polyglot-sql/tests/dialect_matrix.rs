@@ -5315,16 +5315,23 @@ mod hana_regressions {
             }));
         }
         let hana = Dialect::get(DialectType::HANA);
-        for sql in [
-            "SELECT CAST('10.9' AS INT)",
-            "SELECT CAST(x AS INT) FROM t",
-            "SELECT CAST(256 AS TINYINT)",
+        for (sql, targets) in [
+            ("SELECT CAST('10.9' AS INT)", &[DialectType::Trino][..]),
+            ("SELECT CAST(x AS INT) FROM t", &[DialectType::Trino]),
+            (
+                "SELECT CAST(x AS SMALLINT) FROM t",
+                &[DialectType::PostgreSQL, DialectType::Trino],
+            ),
+            (
+                "SELECT CAST(256 AS TINYINT)",
+                &[DialectType::PostgreSQL, DialectType::Trino],
+            ),
         ] {
             let ast = hana.parse(sql).unwrap();
             let json = serde_json::to_string(&ast).unwrap();
             let decoded: Vec<Expression> = serde_json::from_str(&json).unwrap();
             assert!(hana.generate(&decoded[0]).is_ok(), "native {sql}");
-            for target in [DialectType::PostgreSQL, DialectType::Trino] {
+            for &target in targets {
                 assert!(
                     Dialect::get(target).generate(&decoded[0]).is_err(),
                     "{sql} -> {target:?}"
@@ -6191,6 +6198,21 @@ mod hana_regressions {
                 "SELECT a FROM t",
                 "SELECT a FROM t",
             ),
+            (
+                "SELECT COUNT(1) OVER (PARTITION BY CURRENT_USER ORDER BY CURRENT_USER), CURRENT_USER FROM t",
+                "SELECT COUNT(1) OVER (PARTITION BY CURRENT_USER ORDER BY CURRENT_USER), CURRENT_USER FROM t",
+                "SELECT COUNT(1) OVER (PARTITION BY CURRENT_USER ORDER BY CURRENT_USER), CURRENT_USER FROM t",
+            ),
+            (
+                "SELECT g, MEDIAN(x) FROM t GROUP BY g",
+                "SELECT g, PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY x) FROM t GROUP BY g",
+                "SELECT g, MEDIAN(x) FROM t GROUP BY g",
+            ),
+            (
+                "SELECT 2000 - CAST(ar.s AS INT), CAST('7' AS INTEGER) FROM t AS ar",
+                "SELECT 2000 - CAST(TRUNC(CAST(ar.s AS NUMERIC)) AS INT), CAST(TRUNC(CAST('7' AS NUMERIC)) AS INT) FROM t AS ar",
+                "SELECT 2000 - CAST(TRUNC(CAST(ar.s AS DECIMAL(38, 18))) AS INT), CAST(TRUNC(CAST('7' AS DECIMAL(38, 18))) AS INT) FROM t AS ar",
+            ),
         ] {
             for (target, expected) in PREDICATE_TARGETS.into_iter().zip([postgres, duckdb]) {
                 assert_eq!(
@@ -6257,12 +6279,34 @@ mod hana_regressions {
             "CREATE GLOBAL TEMPORARY TABLE t (a INT)",
             "CREATE COLUMN TABLE t (a INT)",
             "UPSERT t (k, v) VALUES (1, 2) WITH PRIMARY KEY",
+            "SELECT MEDIAN(DISTINCT x) FROM t",
+            "SELECT CAST(x AS BIGINT) FROM t",
         ] {
             for target in PREDICATE_TARGETS.into_iter().chain(OTHER_TARGETS) {
                 let result = hana.transpile(sql, target);
                 assert!(is_unsupported(&result), "{sql} -> {target:?}: {result:?}");
             }
         }
+    }
+
+    #[test]
+    fn windowed_median_is_unsupported_on_postgres() {
+        let hana = Dialect::get(DialectType::HANA);
+        let sql = "SELECT MEDIAN(x) OVER (PARTITION BY g) FROM t";
+        assert!(is_unsupported(
+            &hana.transpile(sql, DialectType::PostgreSQL)
+        ));
+        let ast = hana.parse(sql).unwrap();
+        assert!(Dialect::get(DialectType::PostgreSQL)
+            .generate(&ast[0])
+            .is_err());
+        assert_eq!(
+            hana.transpile(sql, DialectType::DuckDB)
+                .map_err(|e| e.to_string()),
+            Ok(vec![
+                "SELECT MEDIAN(x) OVER (PARTITION BY g) FROM t".to_owned()
+            ])
+        );
     }
 
     #[test]
