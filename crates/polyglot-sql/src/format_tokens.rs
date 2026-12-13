@@ -216,3 +216,40 @@ pub(crate) fn hana_datetime_format(input: &str, mysql_style: bool) -> Option<Str
     }
     Some(result)
 }
+
+/// The verified HANA datetime tokens as PostgreSQL `TO_CHAR`/`TO_DATE` templates,
+/// which use the same token names. Separators and quoted literals keep their meaning.
+#[cfg(feature = "generate")]
+pub(crate) fn hana_postgres_datetime_format(input: &str) -> Option<String> {
+    let mut cursor = FormatTokenCursor::new(input);
+    let mut result = String::new();
+    while let Some(ch) = cursor.peek() {
+        if ch == '"' {
+            cursor.next_char();
+            result.push('"');
+            loop {
+                let ch = cursor.next_char()?;
+                if ch == '\\' {
+                    return None;
+                }
+                result.push(ch);
+                if ch == '"' {
+                    break;
+                }
+            }
+            continue;
+        }
+        let token = ["HH24", "YYYY", "MM", "DD", "MI", "SS"]
+            .into_iter()
+            .find(|token| cursor.consume_prefix(token, true));
+        match token {
+            Some(token) => result.push_str(token),
+            None if ch.is_ascii_alphanumeric() || ch == '\\' => return None,
+            None => {
+                cursor.next_char();
+                result.push(ch);
+            }
+        }
+    }
+    Some(result)
+}
