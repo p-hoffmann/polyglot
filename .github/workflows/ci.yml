@@ -2,15 +2,35 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'hana-*', 'sqlrender-rs/**']
     tags: ['v*']
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
+  # The HANA source path in isolation: polyglot-sql's unit tests and the fixture suites
+  # that cover HANA, independent of the release checks below.
+  hana-source:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@1.99.1
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: hana-source
+
+      - name: polyglot-sql unit tests
+        run: cargo test -p polyglot-sql --lib
+
+      - name: Custom dialect fixtures and dialect matrix
+        run: cargo test -p polyglot-sql --test custom_dialect_tests --test dialect_matrix
+
   quality:
     runs-on: ubuntu-latest
     steps:

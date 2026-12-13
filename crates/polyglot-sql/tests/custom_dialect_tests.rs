@@ -63,17 +63,14 @@ fn hana_and_vertica_preserve_each_others_source_semantics() {
             ["SELECT id FROM t"],
         );
     }
-    // A qualified UDF must not become Vertica's postfix factorial operator.
-    assert_eq!(
-        transpile_with_by_name(
-            "SELECT demo.FACTORIAL(3) FROM t",
-            "hana",
-            "vertica",
-            &TranspileOptions::strict(),
-        )
-        .unwrap(),
-        ["SELECT demo.FACTORIAL(3) FROM t"],
-    );
+    // A schema-qualified HANA call has no verified target meaning.
+    assert!(transpile_with_by_name(
+        "SELECT demo.FACTORIAL(3) FROM t",
+        "hana",
+        "vertica",
+        &TranspileOptions::strict(),
+    )
+    .is_err());
     for level in [
         UnsupportedLevel::Ignore,
         UnsupportedLevel::Warn,

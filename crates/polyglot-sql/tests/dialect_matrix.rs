@@ -5807,16 +5807,26 @@ mod hana_regressions {
 
     #[test]
     fn quoted_reserved_names_and_qualified_calls_are_not_builtins() {
-        for (sql, trino) in [
-            (
-                r#"SELECT "CURRENT_USER", t.CURRENT_SCHEMA, demo."ADD_DAYS"(d, 1) FROM t"#,
-                r#"SELECT "CURRENT_USER", t."CURRENT_SCHEMA", demo."ADD_DAYS"(d, 1) FROM t"#,
-            ),
-            (r#"SELECT "COUNT"(x) FROM t"#, r#"SELECT "COUNT"(x) FROM t"#),
+        // Quoted and schema-qualified calls name user objects: kept on HANA,
+        // unsupported elsewhere.
+        for sql in [
+            r#"SELECT "CURRENT_USER", t.CURRENT_SCHEMA, demo."ADD_DAYS"(d, 1) FROM t"#,
+            r#"SELECT "COUNT"(x) FROM t"#,
+            r#"SELECT "SUBSTR"(s, 0, 3) FROM t"#,
         ] {
             assert_eq!(transpile(sql, DialectType::HANA, DialectType::HANA), sql);
-            assert_eq!(transpile(sql, DialectType::HANA, DialectType::Trino), trino);
+            assert!(Dialect::get(DialectType::HANA)
+                .transpile(sql, DialectType::Trino)
+                .is_err());
         }
+        assert_eq!(
+            transpile(
+                r#"SELECT "CURRENT_USER", t.CURRENT_SCHEMA FROM t"#,
+                DialectType::HANA,
+                DialectType::Trino
+            ),
+            r#"SELECT "CURRENT_USER", t."CURRENT_SCHEMA" FROM t"#
+        );
     }
 
     #[test]
