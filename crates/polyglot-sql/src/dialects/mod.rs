@@ -10582,7 +10582,11 @@ mod tests {
             ("CREATE TABLE t (n SMALLDECIMAL ARRAY)", false, false),
             ("ALTER TABLE t ADD (n SMALLDECIMAL ARRAY)", false, false),
             ("ALTER TABLE t ADD (n INT ARRAY)", true, true),
-            ("SELECT COALESCE(ADD_DAYS(d, 1), d) FROM t", false, false),
+            (
+                "SELECT COALESCE(ADD_MONTHS_LAST(d, 1), d) FROM t",
+                false,
+                false,
+            ),
             ("SELECT COALESCE(CAST(x AS INT), 0) FROM t", false, false),
             (
                 "SELECT COALESCE(JSON_VALUE(j, '$.a'), 'x') FROM t",
@@ -10596,11 +10600,11 @@ mod tests {
             ),
             (
                 "SELECT COALESCE(STRING_AGG(x, ','), '') FROM t",
-                false,
+                true,
                 false,
             ),
             (
-                "CREATE TABLE t (n INT DEFAULT ADD_DAYS(d, 1))",
+                "CREATE TABLE t (n INT DEFAULT ADD_MONTHS_LAST(d, 1))",
                 false,
                 false,
             ),
@@ -10655,7 +10659,7 @@ mod tests {
             UnsupportedLevel::Immediate,
         ] {
             for sql in [
-                "SELECT COALESCE(ADD_DAYS(d, 1), d) FROM t",
+                "SELECT COALESCE(ADD_MONTHS_LAST(d, 1), d) FROM t",
                 "SELECT COALESCE(CAST(x AS INT), 0) FROM t",
                 "SELECT COALESCE(JSON_VALUE(j, '$.a'), 'x') FROM t",
                 "CREATE TABLE t (x SMALLDECIMAL ARRAY)",
