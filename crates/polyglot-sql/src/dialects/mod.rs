@@ -10588,6 +10588,7 @@ mod tests {
                 false,
             ),
             ("SELECT COALESCE(CAST(x AS INT), 0) FROM t", false, false),
+            ("SELECT MY_UDF(a) FROM t", false, false),
             (
                 "SELECT COALESCE(JSON_VALUE(j, '$.a'), 'x') FROM t",
                 false,

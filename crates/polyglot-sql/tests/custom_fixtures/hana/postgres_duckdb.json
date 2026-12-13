@@ -224,6 +224,12 @@
       "write": {
         "postgres": "SELECT CAST(s AS NUMERIC) FROM t"
       }
+    },
+    {
+      "sql": "SELECT JARO_SIMILARITY(a, b), JSON_EXTRACT_STRING(j, '$.a') FROM t",
+      "write": {
+        "duckdb": "SELECT JARO_SIMILARITY(a, b), JSON_EXTRACT_STRING(j, '$.a') FROM t"
+      }
     }
   ]
 }
