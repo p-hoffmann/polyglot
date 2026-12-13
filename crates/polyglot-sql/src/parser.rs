@@ -40852,6 +40852,23 @@ impl Parser {
         {
             return self.parse_hana_typed_function(name, upper_name, quoted);
         }
+        if self.config.dialect == Some(crate::dialects::DialectType::HANA)
+            && !crate::function_registry::is_hana_builtin(upper_name)
+        {
+            // Not a HANA built-in: a user-defined or foreign function whose
+            // semantics no target is known to share.
+            return Ok(match self.parse_generic_function(name, false)? {
+                Expression::Function(mut f) => {
+                    f.source_dialect = self.config.dialect;
+                    Expression::Function(f)
+                }
+                Expression::AggregateFunction(mut f) => {
+                    f.source_dialect = self.config.dialect;
+                    Expression::AggregateFunction(f)
+                }
+                other => other,
+            });
+        }
         if self.is_vertica() && !quoted && self.is_vertica_parameter_function(upper_name) {
             return self.parse_vertica_parameter_function(name);
         }

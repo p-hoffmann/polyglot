@@ -20828,6 +20828,19 @@ impl Generator {
         if !Self::hana_postgres_or_duckdb(target) {
             return None;
         }
+        // DuckDB functions found in D2E configurations, which HANA reads as unknown names.
+        if target == DialectType::DuckDB
+            && matches!(
+                name,
+                "JARO_SIMILARITY"
+                    | "JARO_WINKLER_SIMILARITY"
+                    | "JSON_EXTRACT_STRING"
+                    | "JSON_EXISTS"
+                    | "STRPTIME"
+            )
+        {
+            return Some(M::Same);
+        }
         let postgres = target == DialectType::PostgreSQL;
         Some(match (name, args.len()) {
             ("UPPER" | "LOWER" | "ABS" | "FLOOR" | "CEIL" | "LENGTH", 1)
