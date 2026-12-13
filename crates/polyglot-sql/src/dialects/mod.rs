@@ -3021,6 +3021,11 @@ pub struct TranspileOptions {
     pub max_unsupported: usize,
     /// Complexity guard limits used while parsing, transforming, and generating.
     pub complexity_guard: ComplexityGuardOptions,
+    /// Key columns of tables written by HANA `UPSERT … WITH PRIMARY KEY`, by table name
+    /// (exact for a quoted name, any case for an unquoted one). HANA takes them from the
+    /// table's primary key; a target's `ON CONFLICT` needs them named. Read only for HANA
+    /// input.
+    pub hana_upsert_keys: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 #[cfg(feature = "transpile")]
@@ -3031,6 +3036,7 @@ impl Default for TranspileOptions {
             unsupported_level: UnsupportedLevel::Warn,
             max_unsupported: 3,
             complexity_guard: ComplexityGuardOptions::default(),
+            hana_upsert_keys: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -3068,6 +3074,17 @@ impl TranspileOptions {
     /// Set complexity guard limits for parse/transpile/generate recursion-heavy paths.
     pub fn with_complexity_guard(mut self, guard: ComplexityGuardOptions) -> Self {
         self.complexity_guard = guard;
+        self
+    }
+
+    /// Add the key columns of `table` to [`Self::hana_upsert_keys`].
+    pub fn with_hana_upsert_key(
+        mut self,
+        table: impl Into<String>,
+        columns: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.hana_upsert_keys
+            .insert(table.into(), columns.into_iter().map(Into::into).collect());
         self
     }
 }
@@ -10634,7 +10651,7 @@ mod tests {
             ),
             ("SELECT * FROM t FOR JSON", false, false),
             ("CREATE COLUMN TABLE t (n INT)", false, false),
-            ("SELECT * FROM t WITH HINT (NO_INLINE)", false, false),
+            ("SELECT * FROM t WITH HINT (NO_INLINE)", true, true),
         ] {
             let ast = hana.parse(sql).unwrap().remove(0);
             let json = serde_json::to_string(&ast).unwrap();
@@ -10691,7 +10708,6 @@ mod tests {
                 "SELECT CAST(xs AS SMALLDECIMAL ARRAY) FROM t",
                 "CREATE FUNCTION f(x SMALLDECIMAL ARRAY) RETURNS INT AS 1",
                 "SELECT * FROM t FOR JSON",
-                "SELECT * FROM t WITH HINT (NO_INLINE)",
             ] {
                 assert!(
                     hana.transpile_with(

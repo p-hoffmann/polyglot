@@ -6028,7 +6028,6 @@ mod hana_regressions {
             "SELECT CAST(xs AS SMALLDECIMAL ARRAY) FROM t",
             "CREATE FUNCTION f(x SMALLDECIMAL ARRAY) RETURNS INT AS 1",
             "SELECT ADD_MONTHS_LAST(d, 1) FROM t",
-            "SELECT * FROM t WITH HINT (NO_INLINE)",
             "SELECT * FROM t FOR UPDATE IGNORE LOCKED",
             "SELECT * FROM HIERARCHY(SOURCE t)",
             "SELECT JSON_VALUE(j, '$.a' ERROR ON ERROR) FROM t",
@@ -6123,6 +6122,220 @@ mod hana_regressions {
                 transpile(&sql, DialectType::PostgreSQL, DialectType::PostgreSQL),
                 sql
             );
+        }
+    }
+
+    const PREDICATE_TARGETS: [DialectType; 2] = [DialectType::PostgreSQL, DialectType::DuckDB];
+    const OTHER_TARGETS: [DialectType; 9] = [
+        DialectType::BigQuery,
+        DialectType::Snowflake,
+        DialectType::TSQL,
+        DialectType::Oracle,
+        DialectType::Spark,
+        DialectType::SQLite,
+        DialectType::Redshift,
+        DialectType::Trino,
+        DialectType::Databricks,
+    ];
+
+    fn is_unsupported(result: &Result<Vec<String>, polyglot_sql::Error>) -> bool {
+        matches!(result, Err(polyglot_sql::Error::Unsupported { .. }))
+    }
+
+    #[test]
+    fn predicates_and_statements_map_to_postgres_and_duckdb() {
+        let hana = Dialect::get(DialectType::HANA);
+        for (sql, postgres, duckdb) in [
+            (
+                "SELECT a FROM t WHERE s LIKE_REGEXPR 'a.c' FLAG 'i'",
+                "SELECT a FROM t WHERE (CAST(s AS VARCHAR) ~* 'a.c')",
+                "SELECT a FROM t WHERE (REGEXP_MATCHES(CAST(s AS VARCHAR), 'a.c', 'i'))",
+            ),
+            (
+                "SELECT a FROM t WHERE s NOT LIKE_REGEXPR 'it''s colou?r' AND b = 1",
+                "SELECT a FROM t WHERE (NOT CAST(s AS VARCHAR) ~ 'it''s colou?r') AND b = 1",
+                "SELECT a FROM t WHERE (NOT REGEXP_MATCHES(CAST(s AS VARCHAR), 'it''s colou?r')) AND b = 1",
+            ),
+            (
+                r"SELECT a FROM t WHERE s LIKE_REGEXPR '^[a-z]{2,3}\.x+?$|(b|c)*' FLAG 'i'",
+                r"SELECT a FROM t WHERE (CAST(s AS VARCHAR) ~* '^[a-z]{2,3}\.x+?$|(b|c)*')",
+                r"SELECT a FROM t WHERE (REGEXP_MATCHES(CAST(s AS VARCHAR), '^[a-z]{2,3}\.x+?$|(b|c)*', 'i'))",
+            ),
+            (
+                "SELECT SNIPPETS(s) FROM t WHERE CONTAINS(s, '50%_off', FUZZY(0.5))",
+                "SELECT s FROM t WHERE (STRPOS(LOWER(CAST(s AS VARCHAR)), LOWER('50%_off')) > 0)",
+                "SELECT s FROM t WHERE (STRPOS(LOWER(CAST(s AS VARCHAR)), LOWER('50%_off')) > 0)",
+            ),
+            (
+                "SELECT seq.NEXTVAL, s.\"Seq\".CURRVAL FROM DUMMY",
+                "SELECT NEXTVAL('seq'), CURRVAL('s.\"Seq\"') FROM (SELECT 'X' AS DUMMY) AS DUMMY",
+                "SELECT NEXTVAL('seq'), CURRVAL('s.\"Seq\"') FROM (SELECT 'X' AS DUMMY) AS DUMMY",
+            ),
+            (
+                "CREATE LOCAL TEMPORARY COLUMN TABLE \"#t\" (a INT)",
+                "CREATE TEMPORARY TABLE \"#t\" (a INT)",
+                "CREATE TEMPORARY TABLE \"#t\" (a INT)",
+            ),
+            (
+                "CREATE LOCAL TEMPORARY TABLE #t (a INT)",
+                "CREATE TEMPORARY TABLE \"#T\" (a INT)",
+                "CREATE TEMPORARY TABLE \"#T\" (a INT)",
+            ),
+            (
+                "SELECT a FROM #t",
+                "SELECT a FROM \"#T\"",
+                "SELECT a FROM \"#T\"",
+            ),
+            (
+                "SELECT a FROM t WITH HINT (NO_INLINE, IGNORE_PLAN_CACHE)",
+                "SELECT a FROM t",
+                "SELECT a FROM t",
+            ),
+        ] {
+            for (target, expected) in PREDICATE_TARGETS.into_iter().zip([postgres, duckdb]) {
+                assert_eq!(
+                    hana.transpile(sql, target).map_err(|e| e.to_string()),
+                    Ok(vec![expected.to_owned()]),
+                    "{sql} -> {target:?}"
+                );
+                assert!(
+                    Dialect::get(target).parse(expected).is_ok(),
+                    "{expected} does not parse as {target:?}"
+                );
+            }
+            for target in OTHER_TARGETS {
+                // Dropped hints and references to `#` names are not target-specific.
+                if sql.contains("HINT") || sql == "SELECT a FROM #t" {
+                    continue;
+                }
+                let result = hana.transpile(sql, target);
+                assert!(is_unsupported(&result), "{sql} -> {target:?}: {result:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn hints_are_dropped_on_every_target() {
+        let hana = Dialect::get(DialectType::HANA);
+        for target in OTHER_TARGETS {
+            let output = hana
+                .transpile("SELECT a FROM t WITH HINT (NO_INLINE)", target)
+                .unwrap_or_else(|e| panic!("{target:?}: {e}"));
+            assert!(
+                !output[0].to_ascii_uppercase().contains("HINT"),
+                "{output:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unverified_predicates_and_statements_stay_unsupported() {
+        let hana = Dialect::get(DialectType::HANA);
+        for sql in [
+            "SELECT a FROM t WHERE s LIKE_REGEXPR ?",
+            "SELECT a FROM t WHERE s LIKE_REGEXPR p",
+            "SELECT a FROM t WHERE s LIKE_REGEXPR 'a' FLAG 'm'",
+            "SELECT a FROM t WHERE s LIKE_REGEXPR 'a' FLAG 'is'",
+            "SELECT a FROM t WHERE s LIKE_REGEXPR 'a' FLAG ?",
+            r"SELECT a FROM t WHERE s LIKE_REGEXPR '\bword'",
+            r"SELECT a FROM t WHERE s LIKE_REGEXPR '\w+'",
+            r"SELECT a FROM t WHERE s LIKE_REGEXPR '(a)\1'",
+            "SELECT a FROM t WHERE s LIKE_REGEXPR '(?i)a'",
+            "SELECT a FROM t WHERE s LIKE_REGEXPR '[[:alpha:]]'",
+            "SELECT a FROM t WHERE s LIKE_REGEXPR '[a'",
+            "SELECT a FROM t WHERE s LIKE_REGEXPR 'a++'",
+            "SELECT a FROM t WHERE s LIKE_REGEXPR 'a{1000}'",
+            "SELECT a FROM t WHERE s LIKE_REGEXPR 'a{'",
+            "SELECT a FROM t WHERE s LIKE_REGEXPR 'a}'",
+            "SELECT a FROM t WHERE CONTAINS(s, 'x')",
+            "SELECT a FROM t WHERE CONTAINS(s, 'x', EXACT)",
+            "SELECT a FROM t WHERE CONTAINS(s, '', FUZZY(0.5))",
+            "SELECT a FROM t WHERE CONTAINS(LOWER(s), 'x', FUZZY(0.5))",
+            "SELECT SCORE() FROM t WHERE CONTAINS(s, 'x', FUZZY(0.5))",
+            "SELECT t.NEXTVAL FROM t",
+            "SELECT a FROM t AS seq WHERE seq.NEXTVAL > 1",
+            "CREATE GLOBAL TEMPORARY TABLE t (a INT)",
+            "CREATE COLUMN TABLE t (a INT)",
+            "UPSERT t (k, v) VALUES (1, 2) WITH PRIMARY KEY",
+        ] {
+            for target in PREDICATE_TARGETS.into_iter().chain(OTHER_TARGETS) {
+                let result = hana.transpile(sql, target);
+                assert!(is_unsupported(&result), "{sql} -> {target:?}: {result:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn upsert_with_primary_key_needs_its_key_columns() {
+        let hana = Dialect::get(DialectType::HANA);
+        let sql = r#"UPSERT "T" ("K", "V") VALUES (1, 'a') WITH PRIMARY KEY"#;
+        let keys = TranspileOptions::default().with_hana_upsert_key("T", ["K"]);
+        for target in PREDICATE_TARGETS {
+            assert_eq!(
+                hana.transpile_with(sql, target, keys.clone()).map_err(|e| e.to_string()),
+                Ok(vec![
+                    r#"INSERT INTO "T" ("K", "V") VALUES (1, 'a') ON CONFLICT("K") DO UPDATE SET "V" = EXCLUDED."V""#
+                        .to_owned()
+                ]),
+                "{target:?}"
+            );
+            assert_eq!(
+                hana.transpile_with(
+                    r#"UPSERT "T" ("K") VALUES (1) WITH PRIMARY KEY"#,
+                    target,
+                    keys.clone()
+                )
+                .map_err(|e| e.to_string()),
+                Ok(vec![
+                    r#"INSERT INTO "T" ("K") VALUES (1) ON CONFLICT("K") DO NOTHING"#.to_owned()
+                ]),
+                "{target:?}"
+            );
+        }
+        let sqlite = hana
+            .transpile_with(sql, DialectType::SQLite, keys.clone())
+            .unwrap();
+        assert!(sqlite[0].contains("ON CONFLICT"), "{sqlite:?}");
+        assert!(Dialect::get(DialectType::SQLite).parse(&sqlite[0]).is_ok());
+        for (sql, options) in [
+            (sql, TranspileOptions::default()),
+            (
+                sql,
+                TranspileOptions::default().with_hana_upsert_key("U", ["K"]),
+            ),
+            (
+                sql,
+                TranspileOptions::default().with_hana_upsert_key("T", ["X"]),
+            ),
+            (
+                r#"UPSERT "T" ("K", "V") VALUES (1, 'a'), (2, 'b') WITH PRIMARY KEY"#,
+                keys.clone(),
+            ),
+            (
+                r#"UPSERT "T" ("K", "V") VALUES (1, 'a') WHERE "K" = 1"#,
+                keys.clone(),
+            ),
+            (
+                r#"UPSERT "T" VALUES (1, 'a') WITH PRIMARY KEY"#,
+                keys.clone(),
+            ),
+        ] {
+            for target in PREDICATE_TARGETS {
+                let result = hana.transpile_with(sql, target, options.clone());
+                assert!(is_unsupported(&result), "{sql} -> {target:?}: {result:?}");
+            }
+        }
+        for target in [
+            DialectType::BigQuery,
+            DialectType::Snowflake,
+            DialectType::TSQL,
+            DialectType::Oracle,
+        ] {
+            assert!(is_unsupported(&hana.transpile_with(
+                sql,
+                target,
+                keys.clone()
+            )));
         }
     }
 }
