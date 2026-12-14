@@ -274,7 +274,8 @@ enum HanaFunctionMapping {
     Same,
     /// Same arguments and semantics under the target's name.
     Named(&'static str),
-    /// ROUND of a DOUBLE on PostgreSQL, whose ROUND rounds a DOUBLE half to even.
+    /// ROUND of a DOUBLE: PostgreSQL's ROUND rounds a DOUBLE half to even, and DuckDB's
+    /// does not round the scaled value as HANA does.
     RoundDouble,
     Cast(&'static str),
     /// HANA converts exact numerics to integers by truncation.
@@ -21192,7 +21193,7 @@ impl Generator {
         }
         let postgres = target == DialectType::PostgreSQL;
         Some(match (name, args.len()) {
-            ("ROUND", 1 | 2) if postgres && Self::hana_static_double(&args[0]) => M::RoundDouble,
+            ("ROUND", 1 | 2) if Self::hana_static_double(&args[0]) => M::RoundDouble,
             ("UPPER" | "LOWER" | "ABS" | "FLOOR" | "CEIL" | "LENGTH", 1)
             | ("ROUND", 1 | 2)
             | ("CURRENT_DATE" | "CURRENT_USER", 0) => M::Same,
@@ -21492,12 +21493,17 @@ impl Generator {
                 }
             }
             HanaFunctionMapping::Named(name) => return self.generate_vararg_func(name, args),
-            // HANA (as DuckDB) scales by 10^digits, rounds half away from zero and scales back.
+            // HANA scales by 10^digits, rounds half away from zero and scales back.
             HanaFunctionMapping::RoundDouble => {
                 let value = self.generate_to_string(&args[0])?;
+                let double = if target == DialectType::PostgreSQL {
+                    "DOUBLE PRECISION"
+                } else {
+                    "DOUBLE"
+                };
                 let scale = match args.get(1) {
                     Some(digits) => Some(format!(
-                        "POWER(CAST(10 AS DOUBLE PRECISION), {})",
+                        "POWER(CAST(10 AS {double}), {})",
                         self.generate_to_string(digits)?
                     )),
                     None => None,
