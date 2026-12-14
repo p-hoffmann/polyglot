@@ -5839,11 +5839,13 @@ mod hana_regressions {
     #[test]
     fn quoted_function_names_keep_their_quotes() {
         // A quoted name resolves to the same function on HANA, PostgreSQL and DuckDB.
-        let simple_table_function =
-            r#"SELECT COUNT(*) FROM "ConfigDbProcedures_DeleteConfiguration"(1, 'a', 'b')"#;
-        for sql in [
-            simple_table_function,
+        let simple_table_functions = [
+            r#"SELECT COUNT(*) FROM "ConfigDbProcedures_DeleteConfiguration"(1, 'a', 'b')"#,
             r#"SELECT d.n FROM "Config_Delete"() AS d"#,
+        ];
+        for sql in [
+            simple_table_functions[0],
+            simple_table_functions[1],
             r#"SELECT * FROM "S"."Config_Delete"(1)"#,
             r#"SELECT * FROM s."Config_Delete"(1)"#,
             r#"SELECT "My_Func"(a) FROM t"#,
@@ -5863,7 +5865,7 @@ mod hana_regressions {
                     "{sql} -> {target:?}"
                 );
             }
-            if sql != simple_table_function {
+            if !simple_table_functions.contains(&sql) {
                 assert!(
                     Dialect::get(DialectType::HANA)
                         .transpile(sql, DialectType::Trino)
@@ -5872,10 +5874,11 @@ mod hana_regressions {
                 );
             }
         }
-        assert_eq!(
-            transpile(simple_table_function, DialectType::HANA, DialectType::Trino),
-            simple_table_function
-        );
+        // A table function of the simple form is read with no HANA semantics, as an unquoted
+        // one is.
+        for sql in simple_table_functions {
+            assert_eq!(transpile(sql, DialectType::HANA, DialectType::Trino), sql);
+        }
         // An unquoted name folds to upper case on HANA only, and a quoted spelling of a
         // built-in in another case may name the built-in on DuckDB.
         for sql in [
