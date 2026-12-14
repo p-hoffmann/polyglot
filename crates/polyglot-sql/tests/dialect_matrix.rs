@@ -6507,11 +6507,12 @@ mod hana_regressions {
                 "{target:?}"
             );
         }
-        let sqlite = hana
-            .transpile_with(sql, DialectType::SQLite, keys.clone())
-            .unwrap();
-        assert!(sqlite[0].contains("ON CONFLICT"), "{sqlite:?}");
-        assert!(Dialect::get(DialectType::SQLite).parse(&sqlite[0]).is_ok());
+        // SQLite's ON CONFLICT is not verified against HANA.
+        assert!(is_unsupported(&hana.transpile_with(
+            sql,
+            DialectType::SQLite,
+            keys.clone()
+        )));
         for (sql, options) in [
             (sql, TranspileOptions::default()),
             (
@@ -6552,6 +6553,63 @@ mod hana_regressions {
                 keys.clone()
             )));
         }
+    }
+
+    /// HANA divides integers exactly (`7 / 2` is 3.5, a DECIMAL); PostgreSQL's integer division
+    /// truncates, so its dividend becomes NUMERIC unless an operand is statically not an
+    /// integer. DuckDB's `/` is already exact.
+    #[test]
+    fn division_is_exact_on_postgres() {
+        let hana = Dialect::get(DialectType::HANA);
+        for (sql, postgres, duckdb) in [
+            (
+                "SELECT 7 / 2 FROM t",
+                "SELECT CAST(7 AS DECIMAL) / 2 FROM t",
+                "SELECT 7 / 2 FROM t",
+            ),
+            (
+                "SELECT a / b / c FROM t",
+                "SELECT CAST(a AS DECIMAL) / b / c FROM t",
+                "SELECT a / b / c FROM t",
+            ),
+            (
+                "SELECT (a + 1) / COUNT(*) FROM t",
+                "SELECT CAST((a + 1) AS DECIMAL) / COUNT(*) FROM t",
+                "SELECT (a + 1) / COUNT(*) FROM t",
+            ),
+            (
+                "SELECT a / (b / c) FROM t",
+                "SELECT a / (CAST(b AS DECIMAL) / c) FROM t",
+                "SELECT a / (b / c) FROM t",
+            ),
+        ] {
+            for (target, expected) in PREDICATE_TARGETS.into_iter().zip([postgres, duckdb]) {
+                assert_eq!(
+                    hana.transpile(sql, target).map_err(|e| e.to_string()),
+                    Ok(vec![expected.to_owned()]),
+                    "{sql} -> {target:?}"
+                );
+            }
+        }
+        // Statically not an integer: left as written.
+        assert_eq!(
+            hana.transpile(
+                "SELECT a / 2.0, 7.5 / b, a / TO_DECIMAL(10), TO_DOUBLE(a) / 2 FROM t",
+                DialectType::PostgreSQL
+            )
+            .map_err(|e| e.to_string()),
+            Ok(vec![
+                "SELECT a / 2.0, 7.5 / b, a / CAST(10 AS NUMERIC), CAST(a AS DOUBLE PRECISION) / 2 FROM t"
+                    .to_owned()
+            ])
+        );
+        // Other sources keep the target's own division.
+        assert_eq!(
+            Dialect::get(DialectType::PostgreSQL)
+                .transpile("SELECT 7 / 2", DialectType::PostgreSQL)
+                .unwrap(),
+            vec!["SELECT 7 / 2".to_owned()]
+        );
     }
 }
 
