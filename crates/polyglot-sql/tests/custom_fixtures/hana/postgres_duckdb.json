@@ -153,8 +153,8 @@
     {
       "sql": "SELECT UPPER(s), LOWER(s), LENGTH(s), LEFT(s, 3) FROM t",
       "write": {
-        "postgres": "SELECT UPPER(s), LOWER(s), LENGTH(s), LEFT(s, 3) FROM t",
-        "duckdb": "SELECT UPPER(s), LOWER(s), LENGTH(s), LEFT(s, 3) FROM t"
+        "postgres": "SELECT UPPER(CAST(s AS VARCHAR)), LOWER(CAST(s AS VARCHAR)), LENGTH(s), LEFT(s, 3) FROM t",
+        "duckdb": "SELECT UPPER(CAST(s AS VARCHAR)), LOWER(CAST(s AS VARCHAR)), LENGTH(s), LEFT(s, 3) FROM t"
       }
     },
     {
@@ -292,6 +292,13 @@
       "write": {
         "postgres": "SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY CAST(x AS DOUBLE PRECISION)) FROM t",
         "duckdb": "SELECT MEDIAN(CAST(x AS DOUBLE)) FROM t"
+      }
+    },
+    {
+      "sql": "SELECT UPPER(person_id), LOWER(TRIM(s)), UPPER('a'), LOWER(UPPER(s)) FROM t",
+      "write": {
+        "postgres": "SELECT UPPER(CAST(person_id AS VARCHAR)), LOWER(TRIM(s)), UPPER('a'), LOWER(UPPER(CAST(s AS VARCHAR))) FROM t",
+        "duckdb": "SELECT UPPER(CAST(person_id AS VARCHAR)), LOWER(TRIM(s)), UPPER('a'), LOWER(UPPER(CAST(s AS VARCHAR))) FROM t"
       }
     },
     {

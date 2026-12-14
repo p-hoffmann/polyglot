@@ -274,6 +274,8 @@ enum HanaFunctionMapping {
     Same,
     /// Same arguments and semantics under the target's name.
     Named(&'static str),
+    /// The function of the argument cast to VARCHAR.
+    TextArgument,
     /// ROUND of a DOUBLE: PostgreSQL's ROUND rounds a DOUBLE half to even, and DuckDB's
     /// does not round the scaled value as HANA does.
     RoundDouble,
@@ -21194,6 +21196,9 @@ impl Generator {
         let postgres = target == DialectType::PostgreSQL;
         Some(match (name, args.len()) {
             ("ROUND", 1 | 2) if Self::hana_static_double(&args[0]) => M::RoundDouble,
+            // HANA converts a number or datetime to its string form; the targets have no
+            // UPPER(integer), so a value that is not statically text is cast first.
+            ("UPPER" | "LOWER", 1) if !Self::hana_static_text(&args[0]) => M::TextArgument,
             ("UPPER" | "LOWER" | "ABS" | "FLOOR" | "CEIL" | "LENGTH", 1)
             | ("ROUND", 1 | 2)
             | ("CURRENT_DATE" | "CURRENT_USER", 0) => M::Same,
@@ -21332,6 +21337,77 @@ impl Generator {
                         2,
                     ) && Self::hana_static_timestamp(&f.args[0]))
             }
+            _ => false,
+        }
+    }
+
+    /// Whether `expr` is text without looking at column types: a string literal, a parameter
+    /// (left uncast so that typed binding still applies), a cast to a string type or the result
+    /// of a string function.
+    fn hana_static_text(expr: &Expression) -> bool {
+        const STRING_FUNCTIONS: &[&str] = &[
+            "UPPER",
+            "LOWER",
+            "UCASE",
+            "LCASE",
+            "SUBSTR",
+            "SUBSTRING",
+            "SUBSTR_AFTER",
+            "SUBSTR_BEFORE",
+            "TRIM",
+            "LTRIM",
+            "RTRIM",
+            "LEFT",
+            "RIGHT",
+            "REPLACE",
+            "CONCAT",
+            "LPAD",
+            "RPAD",
+            "TO_VARCHAR",
+            "TO_NVARCHAR",
+            "TO_ALPHANUM",
+            "CHAR",
+            "NCHAR",
+        ];
+        match expr {
+            Expression::Literal(l) => {
+                matches!(l.as_ref(), Literal::String(_) | Literal::NationalString(_))
+            }
+            Expression::Parameter(_) | Expression::Placeholder(_) => true,
+            Expression::Paren(p) => Self::hana_static_text(&p.this),
+            Expression::Cast(c) => match &c.to {
+                DataType::Char { .. }
+                | DataType::VarChar { .. }
+                | DataType::String { .. }
+                | DataType::Text
+                | DataType::TextWithLength { .. } => true,
+                DataType::Hana { hana_type } => matches!(
+                    hana_type.name.as_str(),
+                    "NVARCHAR" | "VARCHAR" | "ALPHANUM" | "SHORTTEXT" | "CLOB" | "NCLOB" | "TEXT"
+                ),
+                DataType::Custom { name } => matches!(
+                    name.to_ascii_uppercase().as_str(),
+                    "TEXT" | "VARCHAR" | "NVARCHAR" | "CHARACTER VARYING"
+                ),
+                _ => false,
+            },
+            Expression::Function(f) => STRING_FUNCTIONS
+                .iter()
+                .any(|n| f.name.eq_ignore_ascii_case(n)),
+            Expression::Upper(_)
+            | Expression::Lower(_)
+            | Expression::Substring(_)
+            | Expression::Trim(_)
+            | Expression::LTrim(_)
+            | Expression::RTrim(_)
+            | Expression::Replace(_)
+            | Expression::Left(_)
+            | Expression::Right(_)
+            | Expression::Lpad(_)
+            | Expression::Rpad(_)
+            | Expression::Concat(_)
+            | Expression::ConcatWs(_)
+            | Expression::DPipe(_) => true,
             _ => false,
         }
     }
@@ -21495,6 +21571,11 @@ impl Generator {
                 }
             }
             HanaFunctionMapping::Named(name) => return self.generate_vararg_func(name, args),
+            HanaFunctionMapping::TextArgument => {
+                let name = function.name.to_ascii_uppercase();
+                let value = self.generate_to_string(&args[0])?;
+                self.write(&format!("{name}(CAST({value} AS VARCHAR))"));
+            }
             // HANA scales by 10^digits, rounds half away from zero and scales back.
             HanaFunctionMapping::RoundDouble => {
                 let value = self.generate_to_string(&args[0])?;
