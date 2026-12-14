@@ -240,7 +240,7 @@ enum HanaIntegerInput {
     Integer,
     /// An exact numeric value, truncated like HANA.
     Exact,
-    /// Any other value (column, numeric string), truncated through an exact type.
+    /// Any other value (column, numeric string): text must be an integer, numbers truncate.
     Any,
 }
 
@@ -272,6 +272,10 @@ enum HanaFunctionMapping {
     // The remaining mappings are verified for PostgreSQL and DuckDB only.
     /// Same name, arguments and semantics on the target.
     Same,
+    /// Same arguments and semantics under the target's name.
+    Named(&'static str),
+    /// ROUND of a DOUBLE on PostgreSQL, whose ROUND rounds a DOUBLE half to even.
+    RoundDouble,
     Cast(&'static str),
     /// HANA converts exact numerics to integers by truncation.
     IntegerCast(&'static str),
@@ -20567,10 +20571,10 @@ impl Generator {
         Ok(())
     }
 
-    /// Whether `LIKE_REGEXPR` maps to the target, and whether it is case-insensitive. The
-    /// pattern must be a literal whose syntax PCRE (HANA), PostgreSQL's AREs and RE2 (DuckDB)
-    /// read alike; the only flag is `'i'`.
-    fn hana_like_regexpr(regex: &RegexpFunc, target: DialectType) -> Result<bool> {
+    /// Whether `LIKE_REGEXPR` maps to the target: whether it is case-insensitive, and the
+    /// pattern for the target. The pattern must be a literal whose syntax PCRE (HANA),
+    /// PostgreSQL's AREs and RE2 (DuckDB) read alike; the only flag is `'i'`.
+    fn hana_like_regexpr(regex: &RegexpFunc, target: DialectType) -> Result<(bool, String)> {
         let unsupported = || {
             Self::hana_unsupported_for_target(
                 target,
@@ -20580,18 +20584,88 @@ impl Generator {
         if !Self::hana_postgres_or_duckdb(target) {
             return Err(unsupported());
         }
-        let portable = matches!(&regex.pattern, Expression::Literal(l)
-            if matches!(l.as_ref(), Literal::String(p) if Self::hana_portable_regex(p)));
-        if !portable {
-            return Err(unsupported());
-        }
+        let pattern = match &regex.pattern {
+            Expression::Literal(l) => match l.as_ref() {
+                Literal::String(p) if Self::hana_portable_regex(p) => {
+                    Self::hana_target_regex(p, target).ok_or_else(unsupported)?
+                }
+                _ => return Err(unsupported()),
+            },
+            _ => return Err(unsupported()),
+        };
         match &regex.flags {
-            None => Ok(false),
+            None => Ok((false, pattern)),
             Some(Expression::Literal(l)) if matches!(l.as_ref(), Literal::String(f) if f == "i") => {
-                Ok(true)
+                Ok((true, pattern))
             }
             Some(_) => Err(unsupported()),
         }
+    }
+
+    /// A portable pattern with HANA's (PCRE's) newline rules on the target: `.` does not match
+    /// a newline, a negated bracket expression does, and `$` also matches before a final
+    /// newline. PostgreSQL's `.` matches a newline, so it becomes `[^\n]`; `$` becomes a
+    /// lookahead there. RE2 has no lookahead: `$` is mapped only where nothing follows it in
+    /// its alternative.
+    fn hana_target_regex(pattern: &str, target: DialectType) -> Option<String> {
+        let postgres = target == DialectType::PostgreSQL;
+        let chars: Vec<char> = pattern.chars().collect();
+        let mut out = String::with_capacity(pattern.len());
+        let mut i = 0;
+        let mut in_class = false;
+        let mut depth = 0usize;
+        while i < chars.len() {
+            let c = chars[i];
+            match c {
+                '\\' => {
+                    out.push(c);
+                    out.extend(chars.get(i + 1));
+                    i += 1;
+                }
+                '[' if !in_class => {
+                    in_class = true;
+                    out.push(c);
+                    if chars.get(i + 1) == Some(&'^') {
+                        out.push('^');
+                        i += 1;
+                    }
+                    if chars.get(i + 1) == Some(&']') {
+                        out.push(']');
+                        i += 1;
+                    }
+                }
+                ']' if in_class => {
+                    in_class = false;
+                    out.push(c);
+                }
+                _ if in_class => out.push(c),
+                '(' => {
+                    depth += 1;
+                    out.push(c);
+                }
+                ')' => {
+                    depth = depth.saturating_sub(1);
+                    out.push(c);
+                }
+                '.' if postgres => out.push_str("[^\\n]"),
+                '$' => {
+                    let next = chars.get(i + 1);
+                    if matches!(next, Some('*' | '+' | '?' | '{')) {
+                        return None;
+                    }
+                    if postgres {
+                        out.push_str("(?=\\n?$)");
+                    } else if depth == 0 && matches!(next, None | Some('|')) {
+                        out.push_str("\\n?$");
+                    } else {
+                        return None;
+                    }
+                }
+                _ => out.push(c),
+            }
+            i += 1;
+        }
+        Some(out)
     }
 
     /// A regular expression that matches the same strings in PCRE, PostgreSQL ARE and RE2:
@@ -20664,7 +20738,8 @@ impl Generator {
 
     fn generate_hana_like_regexpr(&mut self, regex: &RegexpFunc, negated: bool) -> Result<()> {
         let target = self.config.dialect.unwrap_or_default();
-        let case_insensitive = Self::hana_like_regexpr(regex, target)?;
+        let (case_insensitive, pattern) = Self::hana_like_regexpr(regex, target)?;
+        let pattern = Expression::string(pattern);
         // HANA matches anywhere in the value's string form, as `~` and REGEXP_MATCHES do.
         self.write(if negated { "(NOT " } else { "(" });
         if target == DialectType::PostgreSQL {
@@ -20675,12 +20750,12 @@ impl Generator {
             } else {
                 " AS VARCHAR) ~ "
             });
-            self.generate_expression(&regex.pattern)?;
+            self.generate_expression(&pattern)?;
         } else {
             self.write("REGEXP_MATCHES(CAST(");
             self.generate_expression(&regex.this)?;
             self.write(" AS VARCHAR), ");
-            self.generate_expression(&regex.pattern)?;
+            self.generate_expression(&pattern)?;
             if case_insensitive {
                 self.write(", 'i'");
             }
@@ -20754,7 +20829,7 @@ impl Generator {
         let plain = cast.format.is_none() && cast.default.is_none();
         if integer.is_none()
             && !Self::hana_exact_numeric(&cast.this)
-            && name == "INT"
+            && matches!(name, "INT" | "BIGINT")
             && plain
             && Self::hana_postgres_or_duckdb(target)
         {
@@ -20802,15 +20877,8 @@ impl Generator {
                 self.generate_expression(&cast.this)?;
                 self.write(")");
             }
-            // As TO_INTEGER: truncate in an exact type that also accepts numeric strings.
             HanaIntegerInput::Any => {
-                self.write("TRUNC(CAST(");
-                self.generate_expression(&cast.this)?;
-                self.write(if target == DialectType::PostgreSQL {
-                    " AS NUMERIC))"
-                } else {
-                    " AS DECIMAL(38, 18)))"
-                });
+                self.generate_hana_integer_value(&cast.this)?;
             }
         }
         self.write(" AS ");
@@ -20820,6 +20888,53 @@ impl Generator {
             name => name,
         });
         self.write(")");
+        Ok(())
+    }
+
+    /// The text HANA converts to an integer for `value` (PostgreSQL and DuckDB): a number is
+    /// truncated; text must be an integer, optionally signed, space-padded or with a positive
+    /// exponent, and other text fails the conversion as it does in HANA. Without a static type
+    /// the value's type is read at run time.
+    fn generate_hana_integer_value(&mut self, value: &Expression) -> Result<()> {
+        let postgres = self.config.dialect == Some(DialectType::PostgreSQL);
+        let v = self.generate_to_string(value)?;
+        let (text, exact) = if postgres {
+            ("TEXT", "NUMERIC")
+        } else {
+            ("VARCHAR", "DECIMAL(38, 18)")
+        };
+        let number = format!("CAST(TRUNC(CAST({v} AS {exact})) AS {text})");
+        let matches = if postgres {
+            format!("CAST({v} AS TEXT) ~ '^ *[+-]?[0-9]+([eE]\\+?[0-9]+)? *$'")
+        } else {
+            format!("REGEXP_FULL_MATCH(CAST({v} AS VARCHAR), ' *[+-]?[0-9]+([eE]\\+?[0-9]+)? *')")
+        };
+        let integer = if postgres {
+            "NUMERIC"
+        } else {
+            "DECIMAL(38, 0)"
+        };
+        let string = format!(
+            "CASE WHEN {matches} THEN CAST(CAST(CAST({v} AS {text}) AS {integer}) AS {text}) \
+             ELSE 'not a valid number string: ' || CAST({v} AS {text}) END"
+        );
+        let is_text = matches!(value, Expression::Literal(l)
+            if matches!(l.as_ref(), Literal::String(_) | Literal::NationalString(_)));
+        if is_text {
+            self.write(&string);
+        } else if Self::hana_exact_numeric(value) || Self::hana_static_double(value) {
+            self.write(&format!("TRUNC(CAST({v} AS {exact}))"));
+        } else if postgres {
+            self.write(&format!(
+                "CASE WHEN PG_TYPEOF({v}) IN (CAST('text' AS REGTYPE), \
+                 CAST('character varying' AS REGTYPE), CAST('character' AS REGTYPE)) \
+                 THEN {string} ELSE {number} END"
+            ));
+        } else {
+            self.write(&format!(
+                "CASE WHEN TYPEOF({v}) = 'VARCHAR' THEN {string} ELSE {number} END"
+            ));
+        }
         Ok(())
     }
 
@@ -21029,7 +21144,8 @@ impl Generator {
     }
 
     /// STRING_AGG skips NULL input and returns NULL for no input on HANA, PostgreSQL and DuckDB.
-    /// MEDIAN averages the two middle values of an even count, as PERCENTILE_CONT(0.5) does.
+    /// MEDIAN of a DOUBLE averages the two middle values of an even count, as PERCENTILE_CONT(0.5)
+    /// does; of an integer it returns an integer, so only a statically DOUBLE argument maps.
     fn hana_aggregate_supported(function: &AggregateFunction, target: DialectType) -> bool {
         if !Self::hana_postgres_or_duckdb(target)
             || function.limit.is_some()
@@ -21039,6 +21155,7 @@ impl Generator {
         }
         if function.name.eq_ignore_ascii_case("MEDIAN") {
             return function.args.len() == 1
+                && Self::hana_static_double(&function.args[0])
                 && !function.distinct
                 && function.filter.is_none()
                 && function.order_by.is_empty();
@@ -21075,10 +21192,14 @@ impl Generator {
         }
         let postgres = target == DialectType::PostgreSQL;
         Some(match (name, args.len()) {
+            ("ROUND", 1 | 2) if postgres && Self::hana_static_double(&args[0]) => M::RoundDouble,
             ("UPPER" | "LOWER" | "ABS" | "FLOOR" | "CEIL" | "LENGTH", 1)
             | ("ROUND", 1 | 2)
             | ("CURRENT_DATE" | "CURRENT_USER", 0) => M::Same,
             ("LEFT", 2) if Self::hana_integer(&args[1]).is_some_and(|n| n >= 0) => M::Same,
+            ("CHAR", 1) if Self::hana_integer(&args[0]).is_some_and(|n| (1..=127).contains(&n)) => {
+                M::Named("CHR")
+            }
             ("TO_DATE", 1) => M::Cast("DATE"),
             ("TO_TIMESTAMP", 1) => M::Cast("TIMESTAMP"),
             // HANA renders a TIMESTAMP with seven fractional digits; a DATE as on the targets.
@@ -21214,6 +21335,38 @@ impl Generator {
         }
     }
 
+    /// Whether HANA types `expr` as a DOUBLE without looking at column types: TO_DOUBLE, a
+    /// DOUBLE cast, a literal with an exponent, or a CASE whose results are such values or NULL.
+    pub(crate) fn hana_static_double(expr: &Expression) -> bool {
+        match expr {
+            Expression::Cast(c) => {
+                matches!(c.to, DataType::Double { .. })
+                    || matches!(&c.to, DataType::Hana { hana_type }
+                        if hana_type.name == "FLOAT"
+                            && hana_type.parameters.first().is_none_or(|p| *p > 24))
+            }
+            Expression::Literal(l) => {
+                matches!(l.as_ref(), Literal::Number(n) if n.contains(['e', 'E']))
+            }
+            Expression::Neg(n) => Self::hana_static_double(&n.this),
+            Expression::Paren(p) => Self::hana_static_double(&p.this),
+            Expression::Function(_) => Self::hana_function_named(expr, &["TO_DOUBLE"], 1),
+            Expression::Case(c) => {
+                let results = c.whens.iter().map(|(_, r)| r).chain(c.else_.as_ref());
+                let mut double = false;
+                for result in results {
+                    match result {
+                        Expression::Null(_) => {}
+                        r if Self::hana_static_double(r) => double = true,
+                        _ => return false,
+                    }
+                }
+                double
+            }
+            _ => false,
+        }
+    }
+
     /// Precision and scale of an exact numeric literal, as written.
     fn hana_decimal_literal(expr: &Expression) -> Option<(usize, usize)> {
         let digits = match expr {
@@ -21338,6 +21491,29 @@ impl Generator {
                     return self.generate_vararg_func(&name, args);
                 }
             }
+            HanaFunctionMapping::Named(name) => return self.generate_vararg_func(name, args),
+            // HANA (as DuckDB) scales by 10^digits, rounds half away from zero and scales back.
+            HanaFunctionMapping::RoundDouble => {
+                let value = self.generate_to_string(&args[0])?;
+                let scale = match args.get(1) {
+                    Some(digits) => Some(format!(
+                        "POWER(CAST(10 AS DOUBLE PRECISION), {})",
+                        self.generate_to_string(digits)?
+                    )),
+                    None => None,
+                };
+                let y = match &scale {
+                    Some(scale) => format!("({value} * {scale})"),
+                    None => format!("({value})"),
+                };
+                let rounded = format!(
+                    "(TRUNC({y}) + CASE WHEN ABS({y} - TRUNC({y})) >= 0.5 THEN SIGN({y}) ELSE 0 END)"
+                );
+                match scale {
+                    Some(scale) => self.write(&format!("({rounded} / {scale})")),
+                    None => self.write(&rounded),
+                }
+            }
             HanaFunctionMapping::Cast(data_type) => {
                 self.write("CAST(");
                 self.generate_expression(&args[0])?;
@@ -21348,14 +21524,7 @@ impl Generator {
                 if Self::hana_integer(&args[0]).is_some() {
                     self.generate_expression(&args[0])?;
                 } else {
-                    // Truncate in an exact type that also accepts numeric strings.
-                    self.write("TRUNC(CAST(");
-                    self.generate_expression(&args[0])?;
-                    self.write(if target == DialectType::PostgreSQL {
-                        " AS NUMERIC))"
-                    } else {
-                        " AS DECIMAL(38, 18)))"
-                    });
+                    self.generate_hana_integer_value(&args[0])?;
                 }
                 self.write(&format!(" AS {data_type})"));
             }
@@ -21365,38 +21534,43 @@ impl Generator {
                 self.write(&format!(" AS DECIMAL({precision}, {scale}))"));
             }
             HanaFunctionMapping::AddInterval { unit, date } => {
+                // HANA drops the fraction of a day, month or year count (toward zero).
+                let truncate = unit != "SECOND" && Self::hana_integer(&args[1]).is_none();
                 self.write(if date { "CAST((" } else { "(" });
                 self.generate_expression(&args[0])?;
                 if target == DialectType::PostgreSQL {
-                    self.write(" + (");
+                    self.write(if truncate { " + TRUNC(CAST(" } else { " + (" });
                     self.generate_expression(&args[1])?;
-                    self.write(&format!(") * INTERVAL '1 {unit}')"));
+                    self.write(if truncate { " AS NUMERIC))" } else { ")" });
+                    self.write(&format!(" * INTERVAL '1 {unit}')"));
                 } else if unit == "SECOND" {
                     self.write(" + TO_SECONDS(CAST(");
                     self.generate_expression(&args[1])?;
                     self.write(" AS DOUBLE)))");
                 } else {
-                    self.write(" + INTERVAL (");
+                    self.write(if truncate {
+                        " + INTERVAL (CAST(TRUNC("
+                    } else {
+                        " + INTERVAL ("
+                    });
                     self.generate_expression(&args[1])?;
+                    self.write(if truncate { ") AS BIGINT)" } else { "" });
                     self.write(&format!(") {unit})"));
                 }
                 if date {
                     self.write(" AS DATE)");
                 }
             }
+            // HANA counts elapsed days, truncated toward zero, as DATE_SUB does.
             HanaFunctionMapping::DaysBetween => {
                 if target == DialectType::PostgreSQL {
-                    self.write("(CAST(");
+                    self.write("CAST(TRUNC(EXTRACT(EPOCH FROM (CAST(");
                     self.generate_expression(&args[1])?;
-                    self.write(" AS DATE) - CAST(");
+                    self.write(" AS TIMESTAMP) - CAST(");
                     self.generate_expression(&args[0])?;
-                    self.write(" AS DATE))");
+                    self.write(" AS TIMESTAMP))) / 86400) AS INT)");
                 } else {
-                    self.write("DATE_DIFF('day', CAST(");
-                    self.generate_expression(&args[0])?;
-                    self.write(" AS DATE), CAST(");
-                    self.generate_expression(&args[1])?;
-                    self.write(" AS DATE))");
+                    self.generate_hana_date_sub("day", args)?;
                 }
             }
             HanaFunctionMapping::SecondsBetween => {
@@ -21449,61 +21623,34 @@ impl Generator {
     }
 
     /// Completed months or years from `args[0]` to `args[1]`: a unit is complete once the
-    /// day of month (and for years the month) of the start is reached. Time of day is ignored.
+    /// day of month (and for years the month) and the time of day of the start are reached.
     /// The same SQL runs on PostgreSQL and DuckDB.
     fn generate_hana_completed_units(&mut self, months: bool, args: &[Expression]) -> Result<()> {
-        let part = |gen: &mut Self, field: &str, arg: usize| -> Result<()> {
-            gen.write(&format!("EXTRACT({field} FROM CAST("));
-            gen.generate_expression(&args[arg])?;
-            gen.write(" AS DATE))");
-            Ok(())
-        };
+        let timestamps = [
+            format!("CAST({} AS TIMESTAMP)", self.generate_to_string(&args[0])?),
+            format!("CAST({} AS TIMESTAMP)", self.generate_to_string(&args[1])?),
+        ];
+        let part = |field: &str, arg: usize| format!("EXTRACT({field} FROM {})", timestamps[arg]);
         // Day of month, or for years month * 100 + day of month.
-        let position = |gen: &mut Self, arg: usize| -> Result<()> {
+        let position = |arg: usize| {
             if months {
-                return part(gen, "DAY", arg);
+                part("DAY", arg)
+            } else {
+                format!("({} * 100 + {})", part("MONTH", arg), part("DAY", arg))
             }
-            gen.write("(");
-            part(gen, "MONTH", arg)?;
-            gen.write(" * 100 + ");
-            part(gen, "DAY", arg)?;
-            gen.write(")");
-            Ok(())
         };
-        let date = |gen: &mut Self, arg: usize| -> Result<()> {
-            gen.write("CAST(");
-            gen.generate_expression(&args[arg])?;
-            gen.write(" AS DATE)");
-            Ok(())
-        };
-        self.write("CAST((");
-        part(self, "YEAR", 1)?;
-        self.write(" - ");
-        part(self, "YEAR", 0)?;
-        self.write(")");
+        let time = |arg: usize| format!("CAST({} AS TIME)", timestamps[arg]);
+        let (start, end) = (&timestamps[0], &timestamps[1]);
+        let mut units = format!("({} - {})", part("YEAR", 1), part("YEAR", 0));
         if months {
-            self.write(" * 12 + ");
-            part(self, "MONTH", 1)?;
-            self.write(" - ");
-            part(self, "MONTH", 0)?;
+            units = format!("{units} * 12 + {} - {}", part("MONTH", 1), part("MONTH", 0));
         }
-        self.write(" - CASE WHEN ");
-        date(self, 1)?;
-        self.write(" >= ");
-        date(self, 0)?;
-        self.write(" AND ");
-        position(self, 1)?;
-        self.write(" < ");
-        position(self, 0)?;
-        self.write(" THEN 1 WHEN ");
-        date(self, 1)?;
-        self.write(" < ");
-        date(self, 0)?;
-        self.write(" AND ");
-        position(self, 1)?;
-        self.write(" > ");
-        position(self, 0)?;
-        self.write(" THEN -1 ELSE 0 END AS INT)");
+        let (p0, p1, t0, t1) = (position(0), position(1), time(0), time(1));
+        self.write(&format!(
+            "CAST({units} - CASE WHEN {end} >= {start} AND ({p1} < {p0} OR ({p1} = {p0} \
+             AND {t1} < {t0})) THEN 1 WHEN {end} < {start} AND ({p1} > {p0} OR ({p1} = {p0} \
+             AND {t1} > {t0})) THEN -1 ELSE 0 END AS INT)"
+        ));
         Ok(())
     }
 
@@ -21514,10 +21661,17 @@ impl Generator {
         target: DialectType,
     ) -> Result<(i64, i64)> {
         if let (Some(precision), Some(scale)) = (precision, scale) {
+            // Text, DOUBLE and columns are truncated after a conversion to an exact type;
+            // DuckDB's DECIMAL(38, 18) holds 20 integer and 18 fractional digits.
+            let converted = match target {
+                DialectType::PostgreSQL => true,
+                DialectType::DuckDB => precision - scale <= 20 && scale <= 18,
+                _ => false,
+            };
             if Self::hana_numeric_target(target)
                 && (1..=38).contains(&precision)
                 && (0..=precision).contains(&scale)
-                && Self::hana_exact_numeric(input)
+                && (Self::hana_exact_numeric(input) || converted)
             {
                 return Ok((precision, scale));
             }
@@ -21557,10 +21711,21 @@ impl Generator {
         } else {
             "TRUNC"
         };
+        // HANA truncates to the scale.
         self.write("CAST(");
         self.write(truncate);
         self.write("(");
-        self.generate_expression(value)?;
+        if Self::hana_exact_numeric(value) {
+            self.generate_expression(value)?;
+        } else {
+            self.write("CAST(");
+            self.generate_expression(value)?;
+            self.write(if self.config.dialect == Some(DialectType::PostgreSQL) {
+                " AS NUMERIC)"
+            } else {
+                " AS DECIMAL(38, 18))"
+            });
+        }
         self.write(&format!(", {scale}) AS DECIMAL({precision}, {scale}))"));
         Ok(())
     }

@@ -3816,11 +3816,14 @@ impl Dialect {
             .map(|expr| {
                 let expr = if track { normalization::sqlite_placeholder_indices(expr)? } else { expr };
                 let expr = if self.dialect_type == DialectType::HANA {
-                    normalization::hana::lower_upsert(
-                        expr,
-                        &opts.hana_upsert_keys,
-                        target_dialect.generator_config.dialect.unwrap_or_default(),
-                    )?
+                    let target = target_dialect.generator_config.dialect.unwrap_or_default();
+                    let expr =
+                        normalization::hana::lower_upsert(expr, &opts.hana_upsert_keys, target)?;
+                    if target == DialectType::HANA {
+                        expr
+                    } else {
+                        normalization::hana::type_derived_doubles(expr)
+                    }
                 } else {
                     expr
                 };
@@ -10701,6 +10704,10 @@ mod tests {
             ),
             ("SELECT MY_UDF(a) FROM t", false, false),
             (r#"SELECT "my_udf"(a) FROM t"#, false, false),
+            ("SELECT MEDIAN(x) FROM t", false, false),
+            ("SELECT MEDIAN(TO_DOUBLE(x)) FROM t", true, false),
+            ("SELECT a FROM t WHERE s LIKE_REGEXPR 'a$|b'", true, false),
+            ("SELECT a FROM t WHERE s LIKE_REGEXPR '(a$)b'", false, false),
             (
                 "SELECT COALESCE(JSON_VALUE(j, '$.a'), 'x') FROM t",
                 false,

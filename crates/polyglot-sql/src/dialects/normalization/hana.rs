@@ -358,3 +358,115 @@ pub(in crate::dialects) fn lower_upsert(
         settings: Vec::new(),
     })))
 }
+
+/// The name a HANA identifier resolves to: unquoted names are upper case.
+fn resolved_name(identifier: &Identifier) -> String {
+    if identifier.quoted {
+        identifier.name.clone()
+    } else {
+        identifier.name.to_ascii_uppercase()
+    }
+}
+
+/// HANA MEDIAN (and ROUND on PostgreSQL) map by the argument's static type. A MEDIAN or ROUND
+/// argument that is a column the one derived table in FROM defines as a DOUBLE (e.g.
+/// `TO_DOUBLE(x) AS y`) is wrapped in TO_DOUBLE, which keeps its value and shows the type
+/// without column metadata.
+pub(in crate::dialects) fn type_derived_doubles(mut expression: Expression) -> Expression {
+    mark_derived_doubles(&mut expression);
+    expression
+}
+
+fn mark_derived_doubles(expression: &mut Expression) {
+    if let Expression::Select(select) = expression {
+        let select: &mut Select = select;
+        if let Some((alias, doubles)) = derived_doubles(select) {
+            let scope = select
+                .expressions
+                .iter_mut()
+                .chain(select.having.as_mut().map(|h| &mut h.this))
+                .chain(
+                    select
+                        .order_by
+                        .iter_mut()
+                        .flat_map(|o| o.expressions.iter_mut().map(|o| &mut o.this)),
+                );
+            for node in scope {
+                wrap_double_columns(node, alias.as_deref(), &doubles);
+            }
+        }
+    }
+    crate::ast_children::for_each_child_mut(expression, mark_derived_doubles);
+}
+
+/// The alias and the DOUBLE columns of the single derived table a SELECT reads.
+fn derived_doubles(select: &Select) -> Option<(Option<String>, Vec<String>)> {
+    let [Expression::Subquery(derived)] = select.from.as_ref()?.expressions.as_slice() else {
+        return None;
+    };
+    let Expression::Select(inner) = &derived.this else {
+        return None;
+    };
+    if !select.joins.is_empty() || !derived.column_aliases.is_empty() {
+        return None;
+    }
+    let names: Vec<(String, bool)> = inner
+        .expressions
+        .iter()
+        .filter_map(|projection| match projection {
+            Expression::Alias(a) => Some((
+                resolved_name(&a.alias),
+                crate::generator::Generator::hana_static_double(&a.this),
+            )),
+            _ => None,
+        })
+        .collect();
+    // A name given twice is ambiguous.
+    let doubles: Vec<String> = names
+        .iter()
+        .filter(|(name, double)| *double && names.iter().filter(|(n, _)| n == name).count() == 1)
+        .map(|(name, _)| name.clone())
+        .collect();
+    (!doubles.is_empty()).then(|| (derived.alias.as_ref().map(resolved_name), doubles))
+}
+
+fn wrap_double_columns(expression: &mut Expression, alias: Option<&str>, doubles: &[String]) {
+    let argument = match expression {
+        // Nested queries have their own FROM.
+        Expression::Select(_)
+        | Expression::Subquery(_)
+        | Expression::Union(_)
+        | Expression::Intersect(_)
+        | Expression::Except(_) => return,
+        Expression::AggregateFunction(f)
+            if f.source_dialect == Some(DialectType::HANA)
+                && f.name.eq_ignore_ascii_case("MEDIAN")
+                && f.args.len() == 1 =>
+        {
+            f.args.first_mut()
+        }
+        Expression::Function(f)
+            if f.source_dialect == Some(DialectType::HANA)
+                && !f.quoted
+                && f.name.eq_ignore_ascii_case("ROUND")
+                && (1..=2).contains(&f.args.len()) =>
+        {
+            f.args.first_mut()
+        }
+        _ => None,
+    };
+    if let Some(argument) = argument {
+        let derived = matches!(&*argument, Expression::Column(c)
+            if doubles.contains(&resolved_name(&c.name))
+                && c.table.as_ref().is_none_or(|t| Some(resolved_name(t).as_str()) == alias));
+        if derived {
+            let column = std::mem::replace(argument, Expression::Null(Null));
+            let mut to_double = Function::new("TO_DOUBLE", vec![column]);
+            to_double.source_dialect = Some(DialectType::HANA);
+            *argument = Expression::Function(Box::new(to_double));
+        }
+    }
+    crate::ast_children::for_each_child_mut(expression, |child| {
+        wrap_double_columns(child, alias, doubles)
+    });
+}
