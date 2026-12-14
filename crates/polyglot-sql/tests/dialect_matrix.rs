@@ -5837,6 +5837,91 @@ mod hana_regressions {
     }
 
     #[test]
+    fn quoted_function_names_keep_their_quotes() {
+        // A quoted name resolves to the same function on HANA, PostgreSQL and DuckDB.
+        let simple_table_function =
+            r#"SELECT COUNT(*) FROM "ConfigDbProcedures_DeleteConfiguration"(1, 'a', 'b')"#;
+        for sql in [
+            simple_table_function,
+            r#"SELECT d.n FROM "Config_Delete"() AS d"#,
+            r#"SELECT * FROM "S"."Config_Delete"(1)"#,
+            r#"SELECT * FROM s."Config_Delete"(1)"#,
+            r#"SELECT "My_Func"(a) FROM t"#,
+            r#"SELECT "my_udf"(a, 1) FROM t"#,
+            r#"SELECT "S"."My_Func"(a) FROM t"#,
+            r#"SELECT s."My_Func"(a) FROM t"#,
+            r#"SELECT a FROM t WHERE "My_Func"(a) = 1"#,
+        ] {
+            for target in [
+                DialectType::HANA,
+                DialectType::PostgreSQL,
+                DialectType::DuckDB,
+            ] {
+                assert_eq!(
+                    transpile(sql, DialectType::HANA, target),
+                    sql,
+                    "{sql} -> {target:?}"
+                );
+            }
+            if sql != simple_table_function {
+                assert!(
+                    Dialect::get(DialectType::HANA)
+                        .transpile(sql, DialectType::Trino)
+                        .is_err(),
+                    "{sql} -> Trino"
+                );
+            }
+        }
+        assert_eq!(
+            transpile(simple_table_function, DialectType::HANA, DialectType::Trino),
+            simple_table_function
+        );
+        // An unquoted name folds to upper case on HANA only, and a quoted spelling of a
+        // built-in in another case may name the built-in on DuckDB.
+        for sql in [
+            "SELECT * FROM s.Config_Delete(1)",
+            "SELECT s.My_Func(a) FROM t",
+            "SELECT MY_UDF(a) FROM t",
+            r#"SELECT "Upper"(s) FROM t"#,
+            r#"SELECT * FROM "S".Config_Delete(1)"#,
+        ] {
+            for target in [DialectType::PostgreSQL, DialectType::DuckDB] {
+                assert!(
+                    Dialect::get(DialectType::HANA)
+                        .transpile(sql, target)
+                        .is_err(),
+                    "{sql} -> {target:?}"
+                );
+            }
+        }
+        // The same holds for T-SQL input.
+        for (sql, want) in [
+            (
+                "SELECT * FROM [Config_Delete](1)",
+                r#"SELECT * FROM "Config_Delete"(1)"#,
+            ),
+            (
+                "SELECT * FROM [dbo].[Config_Delete](1)",
+                r#"SELECT * FROM "dbo"."Config_Delete"(1)"#,
+            ),
+            (
+                "SELECT * FROM db.[dbo].[Config_Delete](1)",
+                r#"SELECT * FROM db."dbo"."Config_Delete"(1)"#,
+            ),
+            (
+                "SELECT * FROM dbo.Config_Delete(1)",
+                "SELECT * FROM dbo.Config_Delete(1)",
+            ),
+        ] {
+            assert_eq!(
+                transpile(sql, DialectType::TSQL, DialectType::PostgreSQL),
+                want,
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
     fn incoming_queries_generate_native_syntax_or_report_unsupported() {
         assert_eq!(
             transpile("SELECT 1", DialectType::Generic, DialectType::HANA),

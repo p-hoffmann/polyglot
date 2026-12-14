@@ -239,6 +239,41 @@
       }
     },
     {
+      "sql": "SELECT COUNT(*) FROM \"ConfigDbProcedures_DeleteConfiguration\"(1, 'a', 'b')",
+      "write": {
+        "postgres": "SELECT COUNT(*) FROM \"ConfigDbProcedures_DeleteConfiguration\"(1, 'a', 'b')",
+        "duckdb": "SELECT COUNT(*) FROM \"ConfigDbProcedures_DeleteConfiguration\"(1, 'a', 'b')"
+      }
+    },
+    {
+      "sql": "SELECT * FROM \"S\".\"Config_Delete\"(1)",
+      "write": {
+        "postgres": "SELECT * FROM \"S\".\"Config_Delete\"(1)",
+        "duckdb": "SELECT * FROM \"S\".\"Config_Delete\"(1)"
+      }
+    },
+    {
+      "sql": "SELECT * FROM s.\"Config_Delete\"(1)",
+      "write": {
+        "postgres": "SELECT * FROM s.\"Config_Delete\"(1)",
+        "duckdb": "SELECT * FROM s.\"Config_Delete\"(1)"
+      }
+    },
+    {
+      "sql": "SELECT \"My_Func\"(a) FROM t",
+      "write": {
+        "postgres": "SELECT \"My_Func\"(a) FROM t",
+        "duckdb": "SELECT \"My_Func\"(a) FROM t"
+      }
+    },
+    {
+      "sql": "SELECT \"S\".\"My_Func\"(a), s.\"My_Func\"(a) FROM t",
+      "write": {
+        "postgres": "SELECT \"S\".\"My_Func\"(a), s.\"My_Func\"(a) FROM t",
+        "duckdb": "SELECT \"S\".\"My_Func\"(a), s.\"My_Func\"(a) FROM t"
+      }
+    },
+    {
       "sql": "SELECT \"SUBSTR\"(s, 0, 3) FROM t",
       "write": {
         "postgres": "SELECT SUBSTRING(s, 1, 3) FROM t",
