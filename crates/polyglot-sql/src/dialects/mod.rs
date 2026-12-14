@@ -3822,7 +3822,8 @@ impl Dialect {
                     if target == DialectType::HANA {
                         expr
                     } else {
-                        normalization::hana::type_derived_doubles(expr)
+                        let expr = normalization::hana::type_derived_doubles(expr);
+                        normalization::hana::exact_division(expr, target)?
                     }
                 } else {
                     expr

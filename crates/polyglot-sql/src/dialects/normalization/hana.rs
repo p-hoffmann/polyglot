@@ -232,8 +232,8 @@ pub(in crate::dialects) fn relation_names(expression: &Expression) -> Vec<String
 }
 
 /// `UPSERT t (cols) VALUES (row) WITH PRIMARY KEY` as `INSERT … ON CONFLICT (keys) DO UPDATE`
-/// on PostgreSQL, DuckDB and SQLite, when `keys` names the key columns of `t`. Anything else
-/// stays an UPSERT, which has no mapping.
+/// on PostgreSQL and DuckDB, when `keys` names the key columns of `t`. Anything else stays an
+/// UPSERT, which has no mapping.
 pub(in crate::dialects) fn lower_upsert(
     expression: Expression,
     keys: &BTreeMap<String, Vec<String>>,
@@ -246,12 +246,9 @@ pub(in crate::dialects) fn lower_upsert(
         .iter()
         .find(|(table, _)| is_name(&upsert.table.name, table))
         .map(|(_, columns)| columns);
-    let Some(key_names) = key_names.filter(|_| {
-        matches!(
-            target,
-            DialectType::PostgreSQL | DialectType::DuckDB | DialectType::SQLite
-        )
-    }) else {
+    let Some(key_names) =
+        key_names.filter(|_| matches!(target, DialectType::PostgreSQL | DialectType::DuckDB))
+    else {
         return Ok(Expression::Upsert(upsert));
     };
     let unsupported =
@@ -357,6 +354,68 @@ pub(in crate::dialects) fn lower_upsert(
         partition_by: None,
         settings: Vec::new(),
     })))
+}
+
+/// HANA divides exactly: the quotient of two integers is a DECIMAL (`7 / 2` is 3.5).
+/// PostgreSQL's integer division truncates, so there the dividend of every `/` becomes a
+/// DECIMAL unless an operand is statically not an integer. DuckDB's `/` already divides exactly.
+pub(in crate::dialects) fn exact_division(
+    expression: Expression,
+    target: DialectType,
+) -> Result<Expression> {
+    if target != DialectType::PostgreSQL {
+        return Ok(expression);
+    }
+    // Bottom-up: a nested division is already exact when its parent is looked at.
+    crate::traversal::transform_all(expression, &|expression| {
+        let Expression::Div(mut division) = expression else {
+            return Ok(expression);
+        };
+        if !non_integer(&division.left) && !non_integer(&division.right) {
+            let left = std::mem::replace(&mut division.left, Expression::Null(Null));
+            division.left = super::operators::cast_expr(
+                left,
+                DataType::Decimal {
+                    precision: None,
+                    scale: None,
+                },
+            );
+        }
+        Ok(Expression::Div(division))
+    })
+}
+
+/// Whether HANA types `expression` as a fractional number without looking at column types: a
+/// literal with a decimal point or an exponent, a conversion to DECIMAL, DOUBLE or REAL, a
+/// quotient, or arithmetic on one of those.
+fn non_integer(expression: &Expression) -> bool {
+    match expression {
+        Expression::Literal(literal) => {
+            matches!(literal.as_ref(), Literal::Number(n) if n.contains(['.', 'e', 'E']))
+        }
+        Expression::Paren(p) => non_integer(&p.this),
+        Expression::Neg(n) => non_integer(&n.this),
+        Expression::Div(_) => true,
+        Expression::Add(op) | Expression::Sub(op) | Expression::Mul(op) => {
+            non_integer(&op.left) || non_integer(&op.right)
+        }
+        Expression::Cast(cast) => match &cast.to {
+            DataType::Decimal { .. } | DataType::Double { .. } | DataType::Float { .. } => true,
+            DataType::Hana { hana_type } => matches!(
+                hana_type.name.as_str(),
+                "DECIMAL" | "SMALLDECIMAL" | "DOUBLE" | "REAL" | "FLOAT"
+            ),
+            _ => false,
+        },
+        Expression::Function(f) => {
+            f.source_dialect == Some(DialectType::HANA)
+                && !f.quoted
+                && ["TO_DECIMAL", "TO_SMALLDECIMAL", "TO_DOUBLE", "TO_REAL"]
+                    .iter()
+                    .any(|name| f.name.eq_ignore_ascii_case(name))
+        }
+        _ => false,
+    }
 }
 
 /// The name a HANA identifier resolves to: unquoted names are upper case.
