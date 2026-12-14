@@ -5902,12 +5902,16 @@ mod hana_regressions {
             ),
             "SELECT CAST(255 AS SMALLINT)"
         );
-        assert!(Dialect::get(DialectType::HANA)
-            .transpile(
+        // HANA truncates a column of any type to the scale (sqlrender-rs probes
+        // cast-decimal-string-col, -double-col, -decimal-col).
+        assert_eq!(
+            transpile(
                 "SELECT CAST(x AS DECIMAL(10, 2)) FROM t",
+                DialectType::HANA,
                 DialectType::DuckDB
-            )
-            .is_err());
+            ),
+            "SELECT CAST(TRUNC(CAST(x AS DECIMAL(38, 18)), 2) AS DECIMAL(10, 2)) FROM t"
+        );
     }
 
     #[test]
@@ -5935,6 +5939,69 @@ mod hana_regressions {
                     "{sql} -> {target}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn rejects_volatile_arguments_that_a_mapping_repeats() {
+        let hana = Dialect::get(DialectType::HANA);
+        for (volatile, stable) in [
+            (
+                "SELECT TO_INTEGER(seq.NEXTVAL) FROM DUMMY",
+                "SELECT TO_INTEGER(s) FROM t",
+            ),
+            (
+                "SELECT TO_BIGINT(TO_VARCHAR(RAND())) FROM DUMMY",
+                "SELECT TO_BIGINT(s) FROM t",
+            ),
+            (
+                "SELECT CAST(seq.NEXTVAL AS INT) FROM DUMMY",
+                "SELECT CAST(s AS INT) FROM t",
+            ),
+            (
+                "SELECT ROUND(TO_DOUBLE(seq.NEXTVAL), 2) FROM DUMMY",
+                "SELECT ROUND(TO_DOUBLE(x), 2) FROM t",
+            ),
+            (
+                "SELECT MONTHS_BETWEEN(d, ADD_DAYS(d, seq.NEXTVAL)) FROM t",
+                "SELECT MONTHS_BETWEEN(d, ADD_DAYS(d, n)) FROM t",
+            ),
+            (
+                "SELECT YEARS_BETWEEN(d, ADD_DAYS(d, seq.CURRVAL)) FROM t",
+                "SELECT YEARS_BETWEEN(d, ADD_DAYS(d, n)) FROM t",
+            ),
+            (
+                "SELECT LOCATE(TO_VARCHAR(seq.NEXTVAL), '1', 2) FROM DUMMY",
+                "SELECT LOCATE(TO_VARCHAR(x), '1', 2) FROM t",
+            ),
+        ] {
+            for target in [DialectType::DuckDB, DialectType::PostgreSQL] {
+                assert!(
+                    hana.transpile(volatile, target).is_err(),
+                    "{volatile} -> {target}"
+                );
+                assert!(
+                    hana.transpile(stable, target).is_ok(),
+                    "{stable} -> {target}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn upper_of_a_timestamp_is_unsupported() {
+        let hana = Dialect::get(DialectType::HANA);
+        for target in [DialectType::DuckDB, DialectType::PostgreSQL] {
+            for sql in [
+                "SELECT UPPER(TO_TIMESTAMP(s)) FROM t",
+                "SELECT LOWER(CAST(s AS SECONDDATE)) FROM t",
+            ] {
+                assert!(hana.transpile(sql, target).is_err(), "{sql} -> {target}");
+            }
+            assert_eq!(
+                transpile("SELECT LOWER(TO_DATE(s)) FROM t", DialectType::HANA, target),
+                "SELECT LOWER(CAST(CAST(s AS DATE) AS VARCHAR)) FROM t"
+            );
         }
     }
 

@@ -20836,6 +20836,14 @@ impl Generator {
             && plain
             && Self::hana_postgres_or_duckdb(target)
         {
+            if Self::hana_volatile(&cast.this) {
+                return Err(Self::hana_unsupported_for_target(
+                    target,
+                    format!(
+                        "HANA {name} CAST: the mapping repeats an argument whose value changes on every call"
+                    ),
+                ));
+            }
             return Ok(HanaIntegerInput::Any);
         }
         if !Self::hana_numeric_target(target)
@@ -20921,8 +20929,10 @@ impl Generator {
             "CASE WHEN {matches} THEN CAST(CAST(CAST({v} AS {text}) AS {integer}) AS {text}) \
              ELSE 'not a valid number string: ' || CAST({v} AS {text}) END"
         );
-        let is_text = matches!(value, Expression::Literal(l)
-            if matches!(l.as_ref(), Literal::String(_) | Literal::NationalString(_)));
+        // A parameter is read as text: PostgreSQL cannot type a parameter under PG_TYPEOF.
+        let is_text = matches!(value, Expression::Parameter(_) | Expression::Placeholder(_))
+            || matches!(value, Expression::Literal(l)
+                if matches!(l.as_ref(), Literal::String(_) | Literal::NationalString(_)));
         if is_text {
             self.write(&string);
         } else if Self::hana_exact_numeric(value) || Self::hana_static_double(value) {
@@ -21013,6 +21023,65 @@ impl Generator {
     }
 
     fn hana_function_mapping(
+        function: &Function,
+        target: DialectType,
+    ) -> Result<HanaFunctionMapping> {
+        let mapping = Self::hana_function_mapping_unchecked(function, target)?;
+        let repeats_arguments = match &mapping {
+            HanaFunctionMapping::Locate { start, .. } => *start != 1,
+            HanaFunctionMapping::RoundDouble | HanaFunctionMapping::CompletedUnits(_) => true,
+            HanaFunctionMapping::IntegerCast(_) => Self::hana_integer(&function.args[0]).is_none(),
+            _ => false,
+        };
+        if repeats_arguments && function.args.iter().any(Self::hana_volatile) {
+            return Err(Self::hana_unsupported_for_target(
+                target,
+                format!(
+                    "HANA {}: the mapping repeats an argument whose value changes on every call",
+                    function.name.to_ascii_uppercase()
+                ),
+            ));
+        }
+        Ok(mapping)
+    }
+
+    /// Whether `expr` reads a sequence or calls a random or UUID function: a value that a
+    /// mapping writing the expression more than once would no longer evaluate once.
+    fn hana_volatile(expr: &Expression) -> bool {
+        use crate::traversal::ExpressionWalk;
+        const VOLATILE: &[&str] = &[
+            "RAND",
+            "RAND_SECURE",
+            "RANDOM",
+            "NEWUID",
+            "SYSUUID",
+            "NEWID",
+            "UUID",
+            "GEN_RANDOM_UUID",
+            "NEXTVAL",
+            "CURRVAL",
+        ];
+        let sequence = |name: &Identifier| {
+            !name.quoted
+                && (name.name.eq_ignore_ascii_case("NEXTVAL")
+                    || name.name.eq_ignore_ascii_case("CURRVAL"))
+        };
+        expr.contains(|e| match e {
+            Expression::Column(c) => c.table.is_some() && sequence(&c.name),
+            Expression::Dot(d) => sequence(&d.field),
+            Expression::Function(f) => VOLATILE.iter().any(|n| f.name.eq_ignore_ascii_case(n)),
+            Expression::Random(_)
+            | Expression::Rand(_)
+            | Expression::Randn(_)
+            | Expression::Randstr(_)
+            | Expression::Uniform(_)
+            | Expression::Uuid(_)
+            | Expression::NextValueFor(_) => true,
+            _ => false,
+        })
+    }
+
+    fn hana_function_mapping_unchecked(
         function: &Function,
         target: DialectType,
     ) -> Result<HanaFunctionMapping> {
@@ -21196,6 +21265,8 @@ impl Generator {
         let postgres = target == DialectType::PostgreSQL;
         Some(match (name, args.len()) {
             ("ROUND", 1 | 2) if Self::hana_static_double(&args[0]) => M::RoundDouble,
+            // HANA writes a TIMESTAMP with seven fractional digits, as in TO_VARCHAR.
+            ("UPPER" | "LOWER", 1) if Self::hana_static_timestamp(&args[0]) => return None,
             // HANA converts a number or datetime to its string form; the targets have no
             // UPPER(integer), so a value that is not statically text is cast first.
             ("UPPER" | "LOWER", 1) if !Self::hana_static_text(&args[0]) => M::TextArgument,
