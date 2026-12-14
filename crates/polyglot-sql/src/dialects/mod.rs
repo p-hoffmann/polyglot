@@ -4764,11 +4764,23 @@ impl Dialect {
                 }
             }
             // Calls to schema objects and syntax HANA does not have (accepted by the
-            // shared parser) have no verified meaning on any target.
+            // shared parser) have no verified meaning on any target, except a schema
+            // function named by a quoted name: PostgreSQL and DuckDB find it as HANA does.
+            // An unquoted name is upper case on HANA only.
+            let quoted_call = matches!(target, DialectType::PostgreSQL | DialectType::DuckDB)
+                && match node {
+                    Expression::MethodCall(m) => {
+                        m.method.quoted
+                            && matches!(m.this, Expression::Column(_) | Expression::Identifier(_))
+                    }
+                    Expression::Function(f) => f.qualified_name.last().is_some_and(|n| n.quoted),
+                    _ => false,
+                };
             let foreign = match node {
-                Expression::MethodCall(_) => Some("Schema-qualified function call"),
+                Expression::MethodCall(_) if !quoted_call => Some("Schema-qualified function call"),
                 Expression::Function(f)
-                    if f.source_dialect.is_none()
+                    if !quoted_call
+                        && f.source_dialect.is_none()
                         && (f.name.contains('.') || f.qualified_name.len() > 1) =>
                 {
                     Some("Schema-qualified function call")

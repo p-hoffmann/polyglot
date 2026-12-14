@@ -5481,6 +5481,9 @@ impl Parser {
                             on_error: None,
                             qualified_name: if self.config.dialect
                                 == Some(crate::dialects::DialectType::ClickHouse)
+                                || first_ident.quoted
+                                || second_ident.quoted
+                                || third_ident.quoted
                             {
                                 vec![first_ident, second_ident, third_ident]
                             } else {
@@ -5561,6 +5564,8 @@ impl Parser {
                         on_error: None,
                         qualified_name: if self.config.dialect
                             == Some(crate::dialects::DialectType::ClickHouse)
+                            || first_ident.quoted
+                            || second_ident.quoted
                         {
                             vec![first_ident, second_ident]
                         } else {
@@ -5754,7 +5759,11 @@ impl Parser {
                         inferred_type: None,
                     }))
                 } else if self.config.dialect == Some(crate::dialects::DialectType::HANA)
-                    && crate::function_registry::is_hana_builtin(&first_name.to_ascii_uppercase())
+                    && crate::function_registry::is_hana_builtin(&if first_ident.quoted {
+                        first_name.clone()
+                    } else {
+                        first_name.to_ascii_uppercase()
+                    })
                 {
                     self.parse_typed_function(&first_name, &first_name.to_ascii_uppercase(), false)?
                 } else {
@@ -5815,9 +5824,15 @@ impl Parser {
                         } else {
                             first_name.clone()
                         };
+                        // A quoted name keeps its quotes, and so its case, on every target.
+                        let quoted = first_ident.quoted && !with_ordinality;
                         let func = Function {
                             on_error: None,
-                            qualified_name: Vec::new(),
+                            qualified_name: if quoted {
+                                vec![first_ident.clone()]
+                            } else {
+                                Vec::new()
+                            },
                             source_dialect: None,
 
                             name: func_name,
@@ -5826,7 +5841,7 @@ impl Parser {
                             trailing_comments,
                             use_bracket_syntax: false,
                             no_parens: false,
-                            quoted: false,
+                            quoted,
                             span: None,
                             inferred_type: None,
                         };

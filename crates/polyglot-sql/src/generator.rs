@@ -301,6 +301,8 @@ enum HanaFunctionMapping {
     Contains,
     /// The first argument as written (SNIPPETS).
     Argument,
+    /// A call of a user function by its quoted name, kept quoted.
+    UserFunction,
 }
 
 enum HanaTypeMapping<'a> {
@@ -21209,6 +21211,14 @@ impl Generator {
         if let Some(mapping) = Self::hana_postgres_duckdb_mapping(&name, args, target) {
             return Ok(mapping);
         }
+        // A quoted name finds the same user function on HANA, PostgreSQL and DuckDB, unless it
+        // spells a built-in in another case: DuckDB resolves function names in any case.
+        if function.quoted
+            && Self::hana_postgres_or_duckdb(target)
+            && !crate::function_registry::is_hana_builtin(&name.to_ascii_uppercase())
+        {
+            return Ok(HanaFunctionMapping::UserFunction);
+        }
         Err(Self::hana_unsupported_for_target(
             target,
             format!("HANA {name}: no verified mapping for these arguments"),
@@ -21642,6 +21652,16 @@ impl Generator {
                 }
             }
             HanaFunctionMapping::Named(name) => return self.generate_vararg_func(name, args),
+            HanaFunctionMapping::UserFunction => {
+                let mut call = function.clone();
+                call.source_dialect = None;
+                if call.qualified_name.is_empty() {
+                    let mut name = Identifier::new(call.name.clone());
+                    name.quoted = true;
+                    call.qualified_name = vec![name];
+                }
+                return self.generate_function(&call);
+            }
             HanaFunctionMapping::TextArgument => {
                 let name = function.name.to_ascii_uppercase();
                 let value = self.generate_to_string(&args[0])?;
