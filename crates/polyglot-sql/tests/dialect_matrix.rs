@@ -5921,7 +5921,7 @@ mod hana_regressions {
             "SELECT LOCATE(s, 'b') FROM t",
             "SELECT LOCATE('abc', '', 2) FROM DUMMY",
             "SELECT LOCATE('abc', '', 1, 2) FROM DUMMY",
-            "SELECT TO_DECIMAL(CAST(s AS NVARCHAR(30)), 10, 2) FROM t",
+            "SELECT TO_DECIMAL(s, 10, p) FROM t",
         ] {
             for target in [
                 DialectType::Trino,
@@ -6155,7 +6155,7 @@ mod hana_regressions {
         for (sql, postgres, duckdb) in [
             (
                 "SELECT a FROM t WHERE s LIKE_REGEXPR 'a.c' FLAG 'i'",
-                "SELECT a FROM t WHERE (CAST(s AS VARCHAR) ~* 'a.c')",
+                r"SELECT a FROM t WHERE (CAST(s AS VARCHAR) ~* 'a[^\n]c')",
                 "SELECT a FROM t WHERE (REGEXP_MATCHES(CAST(s AS VARCHAR), 'a.c', 'i'))",
             ),
             (
@@ -6165,8 +6165,8 @@ mod hana_regressions {
             ),
             (
                 r"SELECT a FROM t WHERE s LIKE_REGEXPR '^[a-z]{2,3}\.x+?$|(b|c)*' FLAG 'i'",
-                r"SELECT a FROM t WHERE (CAST(s AS VARCHAR) ~* '^[a-z]{2,3}\.x+?$|(b|c)*')",
-                r"SELECT a FROM t WHERE (REGEXP_MATCHES(CAST(s AS VARCHAR), '^[a-z]{2,3}\.x+?$|(b|c)*', 'i'))",
+                r"SELECT a FROM t WHERE (CAST(s AS VARCHAR) ~* '^[a-z]{2,3}\.x+?(?=\n?$)|(b|c)*')",
+                r"SELECT a FROM t WHERE (REGEXP_MATCHES(CAST(s AS VARCHAR), '^[a-z]{2,3}\.x+?\n?$|(b|c)*', 'i'))",
             ),
             (
                 "SELECT SNIPPETS(s) FROM t WHERE CONTAINS(s, '50%_off', FUZZY(0.5))",
@@ -6204,14 +6204,14 @@ mod hana_regressions {
                 "SELECT COUNT(1) OVER (PARTITION BY CURRENT_USER ORDER BY CURRENT_USER NULLS FIRST), CURRENT_USER FROM t",
             ),
             (
-                "SELECT g, MEDIAN(x) FROM t GROUP BY g",
-                "SELECT g, PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY x) FROM t GROUP BY g",
-                "SELECT g, MEDIAN(x) FROM t GROUP BY g",
+                "SELECT g, MEDIAN(TO_DOUBLE(x)) FROM t GROUP BY g",
+                "SELECT g, PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY CAST(x AS DOUBLE PRECISION)) FROM t GROUP BY g",
+                "SELECT g, MEDIAN(CAST(x AS DOUBLE)) FROM t GROUP BY g",
             ),
             (
                 "SELECT 2000 - CAST(ar.s AS INT), CAST('7' AS INTEGER) FROM t AS ar",
-                "SELECT 2000 - CAST(TRUNC(CAST(ar.s AS NUMERIC)) AS INT), CAST(TRUNC(CAST('7' AS NUMERIC)) AS INT) FROM t AS ar",
-                "SELECT 2000 - CAST(TRUNC(CAST(ar.s AS DECIMAL(38, 18))) AS INT), CAST(TRUNC(CAST('7' AS DECIMAL(38, 18))) AS INT) FROM t AS ar",
+                r#"SELECT 2000 - CAST(CASE WHEN PG_TYPEOF(ar.s) IN (CAST('text' AS REGTYPE), CAST('character varying' AS REGTYPE), CAST('character' AS REGTYPE)) THEN CASE WHEN CAST(ar.s AS TEXT) ~ '^ *[+-]?[0-9]+([eE]\+?[0-9]+)? *$' THEN CAST(CAST(CAST(ar.s AS TEXT) AS NUMERIC) AS TEXT) ELSE 'not a valid number string: ' || CAST(ar.s AS TEXT) END ELSE CAST(TRUNC(CAST(ar.s AS NUMERIC)) AS TEXT) END AS INT), CAST(CASE WHEN CAST('7' AS TEXT) ~ '^ *[+-]?[0-9]+([eE]\+?[0-9]+)? *$' THEN CAST(CAST(CAST('7' AS TEXT) AS NUMERIC) AS TEXT) ELSE 'not a valid number string: ' || CAST('7' AS TEXT) END AS INT) FROM t AS ar"#,
+                r#"SELECT 2000 - CAST(CASE WHEN TYPEOF(ar.s) = 'VARCHAR' THEN CASE WHEN REGEXP_FULL_MATCH(CAST(ar.s AS VARCHAR), ' *[+-]?[0-9]+([eE]\+?[0-9]+)? *') THEN CAST(CAST(CAST(ar.s AS VARCHAR) AS DECIMAL(38, 0)) AS VARCHAR) ELSE 'not a valid number string: ' || CAST(ar.s AS VARCHAR) END ELSE CAST(TRUNC(CAST(ar.s AS DECIMAL(38, 18))) AS VARCHAR) END AS INT), CAST(CASE WHEN REGEXP_FULL_MATCH(CAST('7' AS VARCHAR), ' *[+-]?[0-9]+([eE]\+?[0-9]+)? *') THEN CAST(CAST(CAST('7' AS VARCHAR) AS DECIMAL(38, 0)) AS VARCHAR) ELSE 'not a valid number string: ' || CAST('7' AS VARCHAR) END AS INT) FROM t AS ar"#,
             ),
         ] {
             for (target, expected) in PREDICATE_TARGETS.into_iter().zip([postgres, duckdb]) {
@@ -6280,7 +6280,11 @@ mod hana_regressions {
             "CREATE COLUMN TABLE t (a INT)",
             "UPSERT t (k, v) VALUES (1, 2) WITH PRIMARY KEY",
             "SELECT MEDIAN(DISTINCT x) FROM t",
-            "SELECT CAST(x AS BIGINT) FROM t",
+            "SELECT MEDIAN(x) FROM t",
+            "SELECT MEDIAN(d) FROM (SELECT TO_DOUBLE(x) AS d, y AS d FROM t)",
+            "SELECT MEDIAN(x) FROM (SELECT TO_DOUBLE(x) AS y FROM t)",
+            "SELECT CAST(x AS SMALLINT) FROM t",
+            "SELECT a FROM t WHERE s LIKE_REGEXPR 'a$*'",
             r"SELECT a FROM t WHERE s LIKE_REGEXPR 'a\_b'",
             "SELECT seq.NEXTVAL, SEQ.nextval FROM DUMMY",
             "SELECT SNIPPETS(s) FROM t",
@@ -6308,7 +6312,7 @@ mod hana_regressions {
     #[test]
     fn windowed_median_is_unsupported_on_postgres() {
         let hana = Dialect::get(DialectType::HANA);
-        let sql = "SELECT MEDIAN(x) OVER (PARTITION BY g) FROM t";
+        let sql = "SELECT MEDIAN(TO_DOUBLE(x)) OVER (PARTITION BY g) FROM t";
         assert!(is_unsupported(
             &hana.transpile(sql, DialectType::PostgreSQL)
         ));
@@ -6320,7 +6324,7 @@ mod hana_regressions {
             hana.transpile(sql, DialectType::DuckDB)
                 .map_err(|e| e.to_string()),
             Ok(vec![
-                "SELECT MEDIAN(x) OVER (PARTITION BY g) FROM t".to_owned()
+                "SELECT MEDIAN(CAST(x AS DOUBLE)) OVER (PARTITION BY g) FROM t".to_owned()
             ])
         );
     }
