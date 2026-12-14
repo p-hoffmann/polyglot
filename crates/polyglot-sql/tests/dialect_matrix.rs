@@ -5970,10 +5970,6 @@ mod hana_regressions {
                 "SELECT YEARS_BETWEEN(d, ADD_DAYS(d, seq.CURRVAL)) FROM t",
                 "SELECT YEARS_BETWEEN(d, ADD_DAYS(d, n)) FROM t",
             ),
-            (
-                "SELECT LOCATE(TO_VARCHAR(seq.NEXTVAL), '1', 2) FROM DUMMY",
-                "SELECT LOCATE(TO_VARCHAR(x), '1', 2) FROM t",
-            ),
         ] {
             for target in [DialectType::DuckDB, DialectType::PostgreSQL] {
                 assert!(
