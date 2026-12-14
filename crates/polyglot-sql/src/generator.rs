@@ -21342,6 +21342,8 @@ impl Generator {
         match expr {
             Expression::Cast(c) => {
                 matches!(c.to, DataType::Double { .. })
+                    // PostgreSQL's type mapping has already spelled DOUBLE out.
+                    || matches!(&c.to, DataType::Custom { name } if name == "DOUBLE PRECISION")
                     || matches!(&c.to, DataType::Hana { hana_type }
                         if hana_type.name == "FLOAT"
                             && hana_type.parameters.first().is_none_or(|p| *p > 24))
