@@ -24,8 +24,8 @@
 //!   midnight, as a `TIMESTAMP`); other units: unsupported.
 //! - `year(d)`, `month(d)` → `YEAR(d)`, `MONTH(d)`; `day(d)` → `DAYOFMONTH(d)`.
 //! - `date_diff` / `datediff('day' | 'month' | 'year', a, b)` for `DATE`s `a`, `b` (DuckDB
-//!   counts unit boundaries) → `DAYS_BETWEEN(a, b)`, `(YEAR(b) - YEAR(a)) * 12 + (MONTH(b) -
-//!   MONTH(a))`, `YEAR(b) - YEAR(a)`; other units: unsupported.
+//!   counts unit boundaries) → `DAYS_BETWEEN(a, b)`, `((YEAR(b) - YEAR(a)) * 12 + (MONTH(b) -
+//!   MONTH(a)))`, `(YEAR(b) - YEAR(a))`; other units: unsupported.
 //! - `substring(s, start[, length])` / `substr` → `SUBSTRING(s, start[, length])`, for a
 //!   `start` of at least 1 and a `length` of at least 0 (DuckDB counts a `start` of 0 or less
 //!   from before the string or from its end).
@@ -258,14 +258,14 @@ fn function(f: Function) -> Result<Expression> {
             let month = |d: &Expression| call("MONTH", vec![d.clone()]);
             match unit(&args[0]).as_deref() {
                 Some("day") => Ok(call("DAYS_BETWEEN", vec![a, b])),
-                Some("month") => Ok(Expression::Add(Box::new(BinaryOp::new(
+                Some("month") => Ok(paren(Expression::Add(Box::new(BinaryOp::new(
                     Expression::Mul(Box::new(BinaryOp::new(
                         paren(sub(year(&b), year(&a))),
                         Expression::number(12),
                     ))),
                     paren(sub(month(&b), month(&a))),
-                )))),
-                Some("year") => Ok(sub(year(&b), year(&a))),
+                ))))),
+                Some("year") => Ok(paren(sub(year(&b), year(&a)))),
                 _ => Err(unsupported(
                     "DuckDB date_diff unit other than day, month, year",
                 )),

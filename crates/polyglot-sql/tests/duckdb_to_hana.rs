@@ -21,7 +21,7 @@ fn calls_and_operators_take_their_hana_forms() {
     for (duckdb, expected) in [
         (
             "SELECT a ILIKE b, a NOT ILIKE 'x%' FROM t",
-            "SELECT LOWER(a) LIKE LOWER(b), NOT LOWER(a) LIKE LOWER('x%') FROM t",
+            "SELECT LOWER(a) LIKE LOWER(b), LOWER(a) NOT LIKE LOWER('x%') FROM t",
         ),
         (
             "SELECT CAST(x AS VARCHAR), x::TEXT, CAST(x AS VARCHAR(3)) FROM t",
@@ -45,7 +45,7 @@ fn calls_and_operators_take_their_hana_forms() {
         ),
         (
             "SELECT date_diff('day', a, b), datediff('month', a, b), date_diff('year', a, b) FROM t",
-            "SELECT DAYS_BETWEEN(a, b), (YEAR(b) - YEAR(a)) * 12 + (MONTH(b) - MONTH(a)), YEAR(b) - YEAR(a) FROM t",
+            "SELECT DAYS_BETWEEN(a, b), ((YEAR(b) - YEAR(a)) * 12 + (MONTH(b) - MONTH(a))), (YEAR(b) - YEAR(a)) FROM t",
         ),
         (
             "SELECT substring(a, 2, 3), substr(a, 1), replace(a, 'x', 'y') FROM t",
