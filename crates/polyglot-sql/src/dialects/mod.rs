@@ -865,6 +865,15 @@ fn expand_select_order_by_all(
     Ok(sel)
 }
 
+/// Rewrites a DuckDB statement or expression into the HANA forms of its calls and operators
+/// (DuckDB read by HANA), for a caller that has checked the operand types the mapping needs.
+/// The mapping, and what each rewrite requires of its operands, is listed in
+/// `normalization/duckdb_to_hana.rs`; `transpile` from DuckDB to HANA applies it too.
+#[cfg(feature = "transpile")]
+pub fn duckdb_to_hana(expr: Expression) -> Result<Expression> {
+    normalization::duckdb_to_hana::rewrite(expr)
+}
+
 /// Applies a dialect transform bottom-up through selected syntax children.
 ///
 /// The public entrypoint uses an explicit task stack for the recursion-heavy shapes

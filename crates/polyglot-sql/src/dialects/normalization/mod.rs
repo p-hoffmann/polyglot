@@ -9,6 +9,7 @@ use super::*;
 mod aggregates;
 mod collections;
 pub(in crate::dialects) mod duckdb;
+pub(in crate::dialects) mod duckdb_to_hana;
 pub(in crate::dialects) mod hana;
 mod json;
 mod operators;
@@ -88,6 +89,11 @@ pub(super) fn normalize(
 
     let expr = if source == DialectType::HANA && target != DialectType::HANA {
         hana::lower_dummy(expr, target)?
+    } else {
+        expr
+    };
+    let expr = if source == DialectType::DuckDB && target == DialectType::HANA {
+        duckdb_to_hana::rewrite(expr)?
     } else {
         expr
     };
