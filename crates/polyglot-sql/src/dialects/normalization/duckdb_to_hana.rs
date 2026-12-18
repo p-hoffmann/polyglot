@@ -212,19 +212,19 @@ fn node(e: Expression) -> Result<Expression> {
             Ok(Expression::Count(c))
         }
         Expression::Sum(mut a) => {
-            a.name = None;
+            a.name = Some("SUM".to_string());
             Ok(Expression::Sum(a))
         }
         Expression::Avg(mut a) => {
-            a.name = None;
+            a.name = Some("AVG".to_string());
             Ok(Expression::Avg(a))
         }
         Expression::Min(mut a) => {
-            a.name = None;
+            a.name = Some("MIN".to_string());
             Ok(Expression::Min(a))
         }
         Expression::Max(mut a) => {
-            a.name = None;
+            a.name = Some("MAX".to_string());
             Ok(Expression::Max(a))
         }
         Expression::Function(f) if f.qualified_name.is_empty() && !f.quoted => function(*f),
